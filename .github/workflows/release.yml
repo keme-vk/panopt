@@ -1,0 +1,107 @@
+name: release
+
+# 0.20.0 / WP2.7：tag 触发的三平台发布流水线。
+# 与 ci.yml 的 release-smoke 门禁共用同一把 PANOPT-REL1 golden 尺子；
+# 这里额外做 release 产物打包 + GitHub Release，供「发布流程」签字。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 发布产物（${{ matrix.target }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: panopt
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: panopt.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: panopt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 构建 release 产物（CLI + C ABI）
+        shell: bash
+        run: |
+          set -e
+          cargo build --release --target ${{ matrix.target }} -p panopt-sdk --bin panopt
+          cargo build --release --target ${{ matrix.target }} -p panopt-capi
+
+      - name: golden 回放（宿主无关，三平台同一基线）
+        shell: bash
+        run: |
+          set -e
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$bin" version | grep -q 'PANOPT/百眼'
+          out=$("$bin" release --verify --manifest release/PANOPT-REL1.json)
+          echo "$out" | grep -q '"ok":true'
+          "$bin" release --generate --out "release-manifest-${{ matrix.target }}.json"
+
+      - name: 打包产物
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          if [ -f "target/${{ matrix.target }}/release/libpanopt_capi.so" ]; then
+            cp "target/${{ matrix.target }}/release/libpanopt_capi.so" dist/
+          fi
+          if [ -f "target/${{ matrix.target }}/release/panopt_capi.dll" ]; then
+            cp "target/${{ matrix.target }}/release/panopt_capi.dll" dist/
+          fi
+          if [ -f "target/${{ matrix.target }}/release/libpanopt_capi.dylib" ]; then
+            cp "target/${{ matrix.target }}/release/libpanopt_capi.dylib" dist/
+          fi
+          cp release-manifest-${{ matrix.target }}.json dist/
+          cp THIRD_PARTY.md dist/
+          cp release/PANOPT-REL1.json dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panopt-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: 核对并发布
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+
+      - name: 三平台清单交叉核对
+        shell: bash
+        run: |
+          set -e
+          list=$(find dist-all -name 'release-manifest-*.json' -print | sort | paste -sd, -)
+          test "$(find dist-all -name 'release-manifest-*.json' | wc -l)" -eq 3
+          out=$(cargo run -q --release -p panopt-sdk --bin panopt -- \
+            release --cross-check --manifests "$list")
+          echo "$out"
+          echo "$out" | grep -q '"ok":true'
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-all/**/*

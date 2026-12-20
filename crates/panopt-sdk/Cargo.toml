@@ -1,0 +1,23 @@
+[package]
+name = "panopt-sdk"
+description = "PANOPT SDK 门面：Rust API、C ABI、批量调度与命令行"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "panopt_sdk"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "panopt"
+path = "src/bin/panopt.rs"
+
+[dependencies]
+panopt-core = { workspace = true }
+panopt-cpu = { workspace = true }
+panopt-analysis = { workspace = true }
+panopt-os = { workspace = true }

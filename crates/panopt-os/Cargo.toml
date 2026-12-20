@@ -1,0 +1,14 @@
+[package]
+name = "panopt-os"
+description = "PANOPT 客户机 OS ABI 层：PE/ELF loader、Windows API 与 Linux syscall 分发、虚拟环境、轨迹与快照"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+panopt-core = { workspace = true }
+panopt-cpu = { workspace = true }
+panopt-analysis = { workspace = true }

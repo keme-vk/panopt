@@ -1,0 +1,12 @@
+[package]
+name = "panopt-cpu"
+description = "PANOPT 客户机虚拟内存与 x86-64 子集解释器（零外部依赖）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+panopt-core = { workspace = true }

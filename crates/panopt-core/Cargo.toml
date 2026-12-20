@@ -1,0 +1,11 @@
+[package]
+name = "panopt-core"
+description = "PANOPT 事件模型、预算、错误与判定结果（零外部依赖）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]

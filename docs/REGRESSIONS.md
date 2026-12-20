@@ -1,0 +1,112 @@
+# PANOPT · 缺陷回归编号索引（REG-NNN）
+
+> 配套：[第五篇《长期工作计划与验收标准》](../../panopt-longterm-plan.html) §6「缺陷回归」与
+> [验收 Checklist](./ACCEPTANCE.md)。本文件把 0.1.0～0.53.0 已修掉的 **14 条真实缺陷**编号入库，
+> 让「修过」变成可复核、可关联 PR、可被 CI 点名的资产。0.16.0 新增 **REG-010**（8 位高字节寄存器，
+> 由 Unicorn 差分 case `mov_al_bh` 抓到）；0.36.0 新增 **REG-011**（`exec_xmm_lane_op` 写回未
+> mask 到 lane 宽度，由 PMULLW 真后端差分发现，0.38.0 补登锚点测试）；0.47.0 新增 **REG-012**
+> （`release`/`audit` 的 JSON 子集解析器递归无深度上限，深层 `[[[…]]]` 直接栈溢出 SIGABRT）；0.49.0 新增 **REG-013**
+（0.48.0 的 `SQRTSS`/`SQRTSD` 误用目的寄存器旧值，未按单源语义取源操作数）；0.53.0 新增 **REG-014**
+（0.52.0 的 `cvt_f32_to_i32` / `cvt_f64_to_i32` 在 `e == -1`（`abs(x) ∈ [0.5,1.0)`）区间误判为 0），共 **14 条**。
+
+## 编号规则
+
+1. `REG-NNN` 三位数字，**只增不复用**；缺陷一旦编号，后续版本即使行为变化也不改号。
+2. 每个编号必须有：一条最小复现/钉死断言的测试、一个稳定的源码锚点、一段「为什么当时没发现」的简述。
+3. **测试名带编号**：保留历史测试名以稳定既有文档命令，同时新增同名语义的 `reg_NNN_*` 锚点测试；
+   两者都进 `cargo test --workspace --all-targets`，不靠人工记忆。
+4. PR 描述必须包含 `REG-NNN`；若缺陷改动了公开契约或 golden，还要同时关联 ADR 编号或 golden diff 理由。
+5. 新缺陷按 `REG-010` 起顺延（当前最新 **REG-014**）；测试名、本表与 CHANGELOG 同批更新，不允许只改代码不入库。
+
+## 索引
+
+| 编号 | 引入/修复版本 | 缺陷与后果 | 修复要点 | 主锚点（测试名） | REG 编号锚点 |
+|---|---|---|---|---|---|
+| **REG-001** | 0.1.0 | loader 初始化写入污染「写后执行」判据，正常加载被误报成脱壳 | `write_init` 独立通路，不进 `wx_hits` / `smc_hits` / 行为日志 | `crates/panopt-cpu/src/memory.rs::write_init_works_on_rx_pages_without_faking_unpacking` | `reg_001_write_init_does_not_fake_unpacking` |
+| **REG-002** | 0.1.0 | 执行不完整却仍报 `clean`，等价于拿预算耗尽当无恶意 | `Incomplete` fail-closed + `incomplete_reason` 必填 | `crates/panopt-sdk/tests/integration.rs::incomplete_analysis_never_reports_clean_for_any_fixture` | `reg_002_incomplete_analysis_never_reports_clean` |
+| **REG-003** | 0.1.0 | CAPE JSON 导出丢 `tags`，trace → replay 后能力标签消失 | 导出/解析 `tags`，保留 `norm:` 与原始 `api` 名 | `crates/panopt-core/src/lib.rs::cape_json_exports_tags_for_replay` | `reg_003_cape_json_exports_tags` |
+| **REG-004** | 0.1.0 | 畸形头 4 字节 `VirtualSize` 可声明约 4 GiB，宿主内存被打爆 | 页表/节大小上限 + `OutOfHeap` 熔断，不按声明值分配 | `crates/panopt-cpu/src/memory.rs::hostile_section_size_cannot_exhaust_host_memory` | `reg_004_hostile_section_size_is_bounded` |
+| **REG-005** | 0.2.0 | `rlib + cdylib` 同 target 在 release 同名输出冲突（cargo#6313），thin LTO 下丢符号 | 拆出纯 `cdylib` 门面 `panopt-capi`，C ABI 零变化 | `crates/panopt-capi/src/lib.rs::version_matches_sdk_abi` | `reg_005_version_matches_sdk_abi` |
+| **REG-006** | 0.3.0 | 手抄 `CLONE_NEWNET=0x00040000`（实为 `CLONE_SYSVSEM`），`unshare()` 返回 0 但 netns 从未生效 | 改 `0x4000_0000`，真实 `unshare(0)` 探测 + inode 比对 + 常量单测 | `crates/panopt-sdk/src/isolation.rs::handwritten_kernel_constants_are_correct` | `reg_006_handwritten_kernel_constants_are_correct` |
+| **REG-007** | 0.4.0 | 「错误码一样」被误判成措施生效；`EACCES` 可能只是目录权限 | `fs_write_blocked` 只认 `EPERM(1)`，默认探针逐项实测并 fail-closed | `crates/panopt-sdk/tests/isolation.rs::default_probe_never_fakes_isolation` | `reg_007_default_probe_never_fakes_isolation` |
+| **REG-008** | 0.5.0 | `MS_REC\|MS_PRIVATE` 失败未短路，只读 remount 可沿 shared propagation 反噬宿主 | `ro_ok = private_ok && mount(...) == 0`；CI 校验宿主根仍可写 | `crates/panopt-sdk/tests/isolation.rs::readonly_root_probe_reports_both_evidences` | `reg_008_readonly_root_probe_reports_both_evidences` |
+| **REG-009** | 0.6.0 | write-fd JEQ 段放在默认 `RET ALLOW` 之后，数组形状全对但控制流不可达 | 第三段前移到默认 ALLOW 之前，控制流顺序单测钉死 | `crates/panopt-sdk/src/isolation.rs::bpf_tests::write_fd_checks_precede_default_allow` | `bpf_tests::reg_009_write_fd_checks_precede_default_allow` |
+| **REG-010** | 0.16.0 | 8 位高字节寄存器 `AH/CH/DH/BH`（opcode `0xb4..=0xb7` 与 ModRM 编码 4..7）被当作低字节：`mov bh,0x22` 写到 RDI 低字节，污染跨平台轨迹 | `get_reg`/`set_reg` 无 REX 时把编码 4..7 读写 bits 8..15；由 Unicorn 差分 case `mov_al_bh` 抓到 | `crates/panopt-cpu/src/x86.rs::reg_010_high_byte_registers_are_bits_8_to_15` | `reg_010_high_byte_registers_are_bits_8_to_15` |
+| **REG-011** | 0.36.0 | `exec_xmm_lane_op` 写回 `out \|= op(a, b) << shift` 未 mask 到 lane 宽度：PMULLW 的 16 位 lane 乘积 `0x8000*0x0002=0x10000` 多出 bit16，左移后落进 lane1 的 bit0，相邻 lane 被污染 | 写回收口为 `out \|= (op(a, b) & mask) << shift`；由 0.36.0 的 Unicorn 真后端差分与独立语义计算器发现，0.38.0 补登编号锚点测试 | `crates/panopt-cpu/src/x86.rs::reg_011_xmm_lane_op_masks_result_to_lane_width` | `reg_011_xmm_lane_op_masks_result_to_lane_width` |
+| **REG-012** | 0.47.0 | `release::ReleaseManifest::parse` 与 `audit::AuditChain::parse` 的 JSON 子集解析器 `value()` 递归无深度上限：50000 层 `[[[…]]]` 或 `{"a":…}` 打穿调用栈 → SIGABRT（rc=134），一个文件即可打崩 `release --verify` / `audit --verify` / `--replay` / `--cross-check`（0.45.0 三项审计只覆盖确定性 / Fault / fuel，未覆盖输入面） | 两个解析器加 `depth: usize` + `MAX_JSON_DEPTH=64`：`[`/`{` 先 `enter()` 超限返回 `Err(Parse("JSON 嵌套深度超过上限 64"))`，退出容器 `depth -= 1`；合法 schema 最深 4 层、64 层不误伤 | `crates/panopt-sdk/src/release.rs::reg_012_release_parse_rejects_excessive_json_nesting_without_stack_overflow`、`crates/panopt-sdk/src/audit.rs::reg_012_audit_parse_rejects_excessive_json_nesting_without_stack_overflow` | 同名 `reg_012_*`（两条） |
+| **REG-014** | 0.52.0 / 0.53.0 | `cvt_f32_to_i32` / `cvt_f64_to_i32` 的 `e == -1` 分支（`abs(x) ∈ [0.5, 1.0)`）误写成 `frac < 0x40_0000 / < 2^51 → 0`：RNE 下 `CVTSS2SI`/`CVTSD2SI` 对 `0.625`、`0.75` 等给出 0 而非 1；0.52.0 的测试只用整数/±0.5/越界值，未覆盖该区间 | 仅 `trunc` 为真或 `frac == 0`（恰 ±0.5，ties-to-even）返回 0，其余 `> 0.5` 按符号返回 ±1；Rust 与 `differential/float_vectors_ext.py` 同步修正；0.53.0 全量 10315 行期望值表驱动标量 2A/2C/2D/5A 逐条复核 | `crates/panopt-cpu/tests/opcode_coverage.rs::reg_014_rne_half_to_one_range_is_one_for_both_f32_and_f64`、`sse_cvt_rne_half_to_one_range_reg_014` | 同名 `reg_014_rne_half_to_one_range_is_one_for_both_f32_and_f64` |
+| **REG-013** | 0.48.0 / 0.49.0 | `SQRTSS`/`SQRTSD` 误把目的寄存器旧值当被开方数（`a.sqrt()` 而非 `b.sqrt()`）：Intel SDM 规定 `SQRTSS xmm1, xmm2/m32` 是**单源**运算，结果只取源 `xmm2/m32`；0.48.0 的测试与差分 case 都用 `xmm1,xmm1` 同寄存器形式，恰好掩盖了该缺陷 | 标量/打包共用 `fp_lane`：`kind=4` 时只读源 `rm`（`y.sqrt()`），不读目的旧值；并显式按真机 SSE 规则收口 NaN（源1优先、SNaN quiet、无效运算 indefinite）；0.49.0 由打包浮点实现复核单源语义时发现，补 `reg_013_*` 锚点（目的 9.0 ≠ 源 4.0） | `crates/panopt-cpu/src/x86.rs::fp_lane` | `crates/panopt-cpu/tests/opcode_coverage.rs::reg_013_scalar_sqrt_is_single_source` |
+
+### 补充锚点
+
+- **REG-004 解析侧**：`crates/panopt-analysis/src/format.rs::parse_limits_bound_section_count_and_size`
+  把节数量与节大小上限钉在 `FormatLimits`，与内存侧 `GuestMemory::with_max_pages` 形成双层护栏。
+- **REG-007 严格验证侧**：`crates/panopt-sdk/tests/isolation.rs::strict_probe_reports_every_measured_effect`
+  断言六项实测逐项成立，且 `mount_ns_changed=false` —— 没做只读根就不许日志看起来像做了。
+- **REG-008 宿主回归**：CI Gate S6.4 在隔离冒烟后执行 `touch` 并复核 `mountinfo` 仍为 `rw`。
+- **REG-011 反证**：把 `out |= (op(a, b) & mask) << shift` 改回 `out |= op(a, b) << shift`，
+  `reg_011_xmm_lane_op_masks_result_to_lane_width` 会在 `c.xmm[0] & 0x0001_0000` 处断言失败
+  （lane1 的 bit0 被置 1）；恢复后通过。同批覆盖 `exec_xmm_lane_op` 的全部派生指令
+  （PADD*/PSUB*/PCMPEQ*/PMULLW/16 位 lane 系列）的 lane 隔离。
+
+- **REG-013 反证**：把 `fp_lane` 的 `kind=4` 改回读 `a.sqrt()`，`reg_013_scalar_sqrt_is_single_source`
+  会立即在「dest 旧值 9.0 而非源 4.0」处失败；恢复为 `y.sqrt()` 后通过。0.49.0 同时用 2016 条
+  TestFloat 期望值表驱动标量与打包指令，任何单源/双源错位都会被逐条比对抓住。
+
+- **REG-012 反证**：把 `enter()` 里的深度比较去掉后，`reg_012_release_parse_…` 立即失败
+  （500 层不再被拒，落到「顶层非对象」校验前已通过解析）；恢复后通过。断言同时钉死
+  「64 层不触发上限」防止把上限设得过小而误伤合法清单。
+
+
+- **REG-014 反证**：把 `cvt_f32_to_i32` / `cvt_f64_to_i32` 的 `e == -1` 分支改回
+  `if frac < 0x40_0000 { return 0; }`，`reg_014_rne_half_to_one_range_is_one_for_both_f32_and_f64`
+  会立即在 `0.625f → 0`（期望 1）处失败；恢复后通过。`float_vectors_ext.rs` 的 9147 条
+  cvt 期望值表（含 0.625 / 0.75 / -0.625 / -2.75 等边界）逐条驱动，防止同类区间再被漏掉。
+
+## 逐条复现命令
+
+```bash
+cd panopt-sdk
+cargo test -p panopt-cpu reg_001 -- --nocapture
+cargo test --test integration reg_002 -- --nocapture
+cargo test -p panopt-core reg_003 -- --nocapture
+cargo test -p panopt-cpu reg_004 -- --nocapture
+cargo test -p panopt-capi reg_005 -- --nocapture
+cargo test -p panopt-sdk --lib reg_006 -- --nocapture
+cargo test --test isolation reg_007 -- --nocapture
+cargo test --test isolation reg_008 -- --nocapture
+cargo test -p panopt-sdk --lib reg_009 -- --nocapture
+cargo test -p panopt-cpu reg_010 -- --nocapture
+cargo test -p panopt-cpu reg_011 -- --nocapture
+cargo test -p panopt-sdk --lib reg_012 -- --nocapture
+cargo test -p panopt-cpu reg_013 -- --nocapture
+cargo test -p panopt-cpu reg_014 -- --nocapture
+# 一次性跑全部编号锚点
+cargo test --workspace --all-targets reg_ -- --nocapture
+```
+
+> `reg_008` 在宿主无 `CAP_SYS_ADMIN` 时走 fail-closed 分支并返回，不制造环境相关 flaky；
+> 它验证的是「绝不假装做了只读根」，而不是「本机一定有 mount namespace 权限」。
+
+## 为什么这些缺陷值得单独编号
+
+- **REG-001 / REG-003 / REG-007** 都是「看起来有信号，其实是假信号」：加载写入、丢标签、`EACCES`。
+  与产品红线「能力 ≠ 恶意 / 模拟事件一律 `attempted` / 预检通过 ≠ 措施生效」直接对应。
+- **REG-002 / REG-004** 是 fail-closed 与资源上限红线：预算耗尽不能报 clean，声明值不能直接分配。
+- **REG-005 / REG-006 / REG-009** 说明「构建配置正确」「API 返回成功」「数组形状正确」都不等于机制生效。
+  它们共同催生了现在的「验证探针 + 控制流单测 + 端到端证据」三层门禁。
+
+## PR 关联模板
+
+```text
+REG-NNN · <一句话缺陷摘要>
+
+- 根因：
+- 修复：
+- 最小复现测试：<测试路径::测试名>（含 reg_NNN 锚点）
+- 影响范围：公开契约 / 内部实现 / 治理文档 / golden（勾选）
+- 验证命令：<具体 cargo 命令>
+- 是否需要同步：CHANGELOG / ACCEPTANCE / REGRESSIONS / ADR-NNN
+```
+
+新增缺陷时先在本文件登记编号，再写测试，最后写代码；顺序反了就很容易又得到一个「只修了表象」的补丁。

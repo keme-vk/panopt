@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.python-version
+
+# Crash dumps / OS noise
+core.*
+*.core
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local scratch outputs
+*.pfbt
+*.log
+/tmp/

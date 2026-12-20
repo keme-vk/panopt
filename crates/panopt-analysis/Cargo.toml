@@ -1,0 +1,12 @@
+[package]
+name = "panopt-analysis"
+description = "PANOPT 有界解析、内存事件、脱壳判据、规则与打分"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+panopt-core = { workspace = true }

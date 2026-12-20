@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/panopt-core",
+    "crates/panopt-cpu",
+    "crates/panopt-analysis",
+    "crates/panopt-os",
+    "crates/panopt-sdk",
+    "crates/panopt-capi",
+]
+
+[workspace.package]
+version = "0.55.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/panopt"
+authors = ["PANOPT contributors"]
+
+[workspace.dependencies]
+panopt-core = { path = "crates/panopt-core" }
+panopt-cpu = { path = "crates/panopt-cpu" }
+panopt-analysis = { path = "crates/panopt-analysis" }
+panopt-os = { path = "crates/panopt-os" }
+panopt-sdk = { path = "crates/panopt-sdk" }
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+strip = true

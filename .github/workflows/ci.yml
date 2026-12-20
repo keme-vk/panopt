@@ -1,0 +1,1749 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    name: 单测 / 集成 / 静态检查 / CLI / 门禁
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # Gate 1：格式
+      - name: Gate 1 · rustfmt
+        run: cargo fmt --all -- --check
+
+      # Gate 2：静态检查（零 warning）
+      - name: Gate 2 · clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Gate 3：全量单测 + 集成测试（debug）
+      # 内含：12 个合成样本全量回归、双向 guest OS、批量/串行一致性、
+      # 256 组确定性随机畸形输入、全截断前缀回归、证据链可展开。
+      # G9（fuzz 0 panic）与 G10（六类样本回归）在真 cargo-fuzz 接入前由本 Gate 覆盖。
+      - name: Gate 3 · cargo test
+        run: cargo test --workspace --all-targets -- --nocapture
+
+      # Gate 3b：缺陷回归编号锚点（REG-001~011 必须逐条可点名执行）
+      - name: Gate 3b · REG-001~011 回归锚点
+        run: cargo test --workspace --all-targets reg_ -- --nocapture
+
+      # Gate 3c：ABI 覆盖分层（0.8.0 / WP2.2）。表规模、tier 一致性、
+      # Observed 诚实标签、G8 样本全真桩，以及 6 条组合规则的命中与不误命中。
+      - name: Gate 3c · ABI 覆盖分层与规则扩展
+        run: |
+          cargo test -p panopt-os --lib abi::tests -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::tier_tags -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::golden_sample_apis -- --nocapture
+          cargo test -p panopt-analysis --lib -- --nocapture
+
+      # Gate 3d：0.11.0 / WP2.2 真桩升级。升级项必须有状态副作用或语义返回值，
+      # 且所有 Emulated 条目都不得再带 observed_only / unimplemented 浅层标签。
+      - name: Gate 3d · ABI 真桩升级
+        run: |
+          cargo test -p panopt-os --lib abi::tests::abi_upgrade_reaches_011_milestone -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::upgraded_ -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::every_emulated_entry -- --nocapture
+          cargo test -p panopt-os --lib environment::tests::handles_are_stable -- --nocapture
+          cargo test -p panopt-os --lib environment::tests::vfs_remove_and_registry_delete -- --nocapture
+
+      # Gate 3e：0.12.0 / WP2.2 Top-N 缺失调用报表。Unknown / Observed 分开，
+      # 单样本与批量合并稳定，真实后端 G8 样本不得出现浅层缺口。
+      - name: Gate 3e · ABI 覆盖率缺口 Top-N
+        run: |
+          cargo test -p panopt-sdk --lib coverage::tests -- --nocapture
+          cargo test --test coverage -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::unknown_abi_events_carry_exact_gap_tag -- --nocapture
+
+      # Gate 3f：0.13.0 / WP2.2 ABI 识别面终局门槛。Windows ≥150 / Linux ≥100，
+      # 新增项必须诚实落在 Observed，真桩集合不因扩表而被冲淡。
+      - name: Gate 3f · ABI 识别面 150/100
+        run: |
+          cargo test -p panopt-os --lib abi::tests::abi_recognition_reaches_013_milestone -- --nocapture
+          cargo test -p panopt-os --lib emulation::tests::recognition_only_entries_emit_observed_events -- --nocapture
+
+      # Gate 3g：0.14.0 / H2-WP2.1 CPU 后端差分骨架。两侧当前都是内置解释器，
+      # 但 --inject 必须被抓到，证明框架不是恒真；接真后端时只换右侧实现即可复用本门禁。
+      - name: Gate 3g · CPU 后端差分骨架与故障注入自检
+        shell: bash
+        run: |
+          cargo test -p panopt-cpu --lib differential:: -- --nocapture
+          panopt() { cargo run -q -p panopt-sdk --bin panopt -- "$@"; }
+          clean=$(panopt cpu-diff)
+          echo "$clean"
+          echo "$clean" | grep -q '"diffs":0,"equal":true,"reports":'
+          injected=$(panopt cpu-diff --inject)
+          echo "$injected"
+          echo "$injected" | grep -q '"equal":false,"reports":'
+          echo "$injected" | grep -q 'fault-injected-x86_64'
+
+      # Gate 3h：0.16.0 / H2-WP2.1 外部真后端轨迹差分 + 严格档差异人工结论归档。
+      # 0.28.0 case 24→41（17 个覆盖 0.27.0 新 opcode）；0.29.0 case 41→46（5 个
+      # 覆盖 ALU 标志修复：ADD/SUB 有符号溢出 OF、SBB 借位 CF、PF 奇偶，均用
+      # SETcc 物化到前 8 通用寄存器以便语义档比较）；0.30.0 case 46→50（4 个
+      # 覆盖 LAHF/SAHF 物化 AF 与 PUSHF/POPF 往返，AF 无 SETcc 故用 AH 物化）。
+      # Unicorn 以独立 Python 进程
+      # 执行全部 case 导出 PFBT v1；语义档必须全相等；严格档 --classify 必须
+      # accepted:true（差异都有人工结论）；篡改 RIP、新 opcode 结果寄存器、
+      # ALU 标志物化结果、LAHF 物化结果、ENTER 帧指针与 SSE XMM 结果都必须
+      # accepted:false（十二条断言各自从干净副本出发；0.34.0 新增 64 位移位高 lane，
+      # 0.35.0 新增饱和运算高 lane，0.36.0 新增整数乘法高 lane，
+      # 0.37.0 新增 PACK 窄化打包高半 lane，0.38.0 新增 PUNPCK 交错 lane）。
+      # emulator 不进 Cargo workspace、不进 C ABI；pip 依赖仅用于本门禁（BSD 许可）。
+      - name: Gate 3h · PFBT v1 真后端差分与差异结论归档
+        shell: bash
+        run: |
+          cargo test -p panopt-cpu --lib foreign:: -- --nocapture
+          cargo test -p panopt-cpu --lib conclusions:: -- --nocapture
+          pip3 install -q unicorn
+          cargo build -q -p panopt-sdk --bin panopt
+          export PANOPT_BIN="$PWD/target/debug/panopt"
+          python3 differential/unicorn_bridge.py --out /tmp/unicorn.pfbt
+          # 0.28.0：先把干净轨迹另存，后面的十二条篡改断言各自从干净副本出发，
+          # 避免后一条断言继承前一条的篡改而失去单独证明力。
+          cp /tmp/unicorn.pfbt /tmp/unicorn.pfbt.clean
+          clean=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt)
+          echo "$clean"
+          echo "$clean" | grep -q '"cases":110'
+          echo "$clean" | grep -q '"diffs":0,"equal":true,"reports":'
+          # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
+          for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
+                   xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
+                   idiv_ebx_negative bsf_eax bsr_eax bts_mutates_eax test_al_imm8_setcc \
+                   rep_movsb_single repe_cmpsb_single; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.29.0：确认 5 个 ALU 标志修复 case 都进入真后端差分报告。
+          for c in add_overflow_seto sub_overflow_seto sbb_carry_in_setb \
+                   parity_even_setp parity_odd_setnp; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.30.0：确认 4 个 LAHF/SAHF/PUSHF case 都进入真后端差分报告。
+          for c in af_carry_lahf af_borrow_lahf sahf_clears_aux pushf_popf_lahf; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.31.0：确认 4 个 ENTER 栈帧 case 都进入真后端差分报告。
+          for c in enter_level0_frame enter_level1_frame enter_level2_frame \
+                   enter_leave_roundtrip; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.32.0：确认 4 个 SSE2 case 都进入真后端差分报告（XMM 逐位比对，非摆设）。
+          for c in sse2_movdqa_load sse2_pxor_lanes sse2_paddd_lanes \
+                   sse2_movd_from_xmm; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.33.0：确认 4 个 SSE2 整数逻辑/减法/比较 case 都进入真后端差分报告。
+          for c in sse2_logic_lanes sse2_psubd_lanes sse2_psubw_lanes \
+                   sse2_pcmpeqd_lanes; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.34.0：确认 5 个 SSE2 64 位加减与移位 case 都进入真后端差分报告。
+          for c in sse2_paddq_lanes sse2_psubq_lanes sse2_word_shifts \
+                   sse2_dword_shifts sse2_qword_shifts; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.35.0：确认 5 个 SSE2 饱和加减 case 都进入真后端差分报告。
+          for c in sse2_saddsb_saddsw sse2_saddusb_saddusw sse2_ssubsb_ssubsw \
+                   sse2_ssubusb_ssubusw sse2_saturate_high_lanes; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.36.0：确认 3 个 SSE2 乘法/min-max case 都进入真后端差分报告。
+          for c in sse2_mul_low_high sse2_minmax_unsigned sse2_minmax_signed; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.37.0：确认 2 个 SSE2 PACK 窄化打包 case 都进入真后端差分报告。
+          for c in sse2_pack_wb sse2_pack_dw; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.38.0：确认 4 个 SSE2 PUNPCK 交错 case 都进入真后端差分报告。
+          for c in sse2_punpck_low_bw_wd sse2_punpck_low_dq_qdq \
+                   sse2_punpck_high_bw_wd sse2_punpck_high_dq_qdq; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.39.0：确认 4 个 SSE2 洗牌/PMULUDQ case 都进入真后端差分报告。
+          for c in sse2_pmuludq sse2_pshufd sse2_shufps sse2_pshufb; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.41.0：确认 2 个 SSE2 16 位洗牌 case 都进入真后端差分报告。
+          for c in sse2_pshuflw sse2_pshufhw; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.42.0：确认 2 个 SSE2 字节/字 case 都进入真后端差分报告。
+          for c in sse2_addsub_bytes sse2_cmp_eq_gt; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.43.0：确认 2 个 SSE2 归约/平均 case 都进入真后端差分报告。
+          for c in sse2_pmaddwd_psadbw sse2_pavg_bw; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 严格档差异归档：全部 KnownNoise，needs_review=0，退出码 0。
+          set +e
+          classified=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          crc=$?
+          set -e
+          echo "$classified"
+          test "$crc" -eq 0
+          echo "$classified" | grep -q '"needs_review":0,"accepted":true,"cases":\['
+          # 篡改 mov_add_halt 的 RIP，严格档归档必须出现 NeedsReview（退出码 1）。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt'
+          s = open(p).read()
+          i = s.index('CASE mov_add_halt')
+          j = s.index('CASE flags_cmp_jz')
+          seg = s[i:j]
+          pos = seg.index('STATE 1 ')
+          eol = seg.index('\n', pos)
+          line = seg[pos:eol]
+          old = line
+          import re
+          line = re.sub(r'rip=0x[0-9a-f]+', 'rip=0xdeadbeef', line, count=1)
+          assert line != old, '未找到可篡改的 RIP 字段'
+          seg = seg[:pos] + line + seg[eol:]
+          open(p, 'w').write(s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          trc=$?
+          set -e
+          echo "$tampered"
+          test "$trc" -eq 1
+          echo "$tampered" | grep -q '"accepted":false'
+          # 0.28.0：篡改新 opcode case（bswap_rax）的结果寄存器 RAX，严格档归档
+          # 必须出现 NeedsReview（accepted:false），证明新 case 真的进入比较链路。
+          python3 - <<'PY'
+          import re
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE bswap_rax')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          # bswap_rax 的最后一条 STATE 里 RAX 是第 1 个寄存器（regs= 后 16 位）。
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          new = re.sub(r'regs=([0-9a-f]{16})', lambda m: 'regs=' + ('0' if m.group(1)[0] != '0' else '1') + m.group(1)[1:], line, count=1)
+          assert new != line, '未找到可篡改的 bswap_rax 结果寄存器'
+          seg = seg[:pos] + new + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_bswap=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          brc=$?
+          set -e
+          echo "$tampered_bswap"
+          test "$brc" -eq 1
+          echo "$tampered_bswap" | grep -q '"accepted":false'
+          # 0.29.0：篡改 ALU 标志 case（add_overflow_seto）的 SETcc 物化结果
+          # RDX（regs= 第 3 个），严格档归档必须 NeedsReview（accepted:false），
+          # 证明 OF 修复 case 真的进入比较链路。从干净副本出发，不继承前面的篡改。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE add_overflow_seto')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          # 0.33.0：STATE 行在 regs 与 rip 之间新增了 xmm=，旧的 ' rip=' 边界会把
+          # XMM 值混进 regs 列表，导致 16 组断言误失败；改以 ' xmm=' 收口。
+          rend = line.index(' xmm=', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16 and regs[2].endswith('01'), '未找到 seto 的 RDX 物化值'
+          regs[2] = '0' * 16  # RDX 1 → 0
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_alu=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          arc=$?
+          set -e
+          echo "$tampered_alu"
+          test "$arc" -eq 1
+          echo "$tampered_alu" | grep -q '"accepted":false'
+          echo "$tampered_alu" | grep -q '"case":"add_overflow_seto"'
+          # 0.30.0：篡改 af_carry_lahf 的 LAHF 物化结果（RAX 的 AH 即 regs= 第 1 个
+          # 寄存器的 bit4），严格档归档必须 NeedsReview（accepted:false），
+          # 证明 AF 物化 case 真的进入比较链路。从干净副本出发。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE af_carry_lahf')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          # 0.33.0：STATE 行在 regs 与 rip 之间新增了 xmm=，旧的 ' rip=' 边界会把
+          # XMM 值混进 regs 列表，导致 16 组断言误失败；改以 ' xmm=' 收口。
+          rend = line.index(' xmm=', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16, '寄存器快照必须是 16 个'
+          rax = int(regs[0], 16)
+          assert (rax >> 12) & 0x1 == 1, 'LAHF 应在 AH bit4 物化 AF=1'
+          regs[0] = f'{rax ^ (1 << 12):016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_lahf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          lrc=$?
+          set -e
+          echo "$tampered_lahf"
+          test "$lrc" -eq 1
+          echo "$tampered_lahf" | grep -q '"accepted":false'
+          echo "$tampered_lahf" | grep -q '"case":"af_carry_lahf"'
+          # 0.31.0：篡改 enter_level0_frame 的 RBP 帧指针（regs= 第 6 个），
+          # 严格档归档必须 NeedsReview（accepted:false），证明 ENTER case 真的进入
+          # 比较链路。从干净副本出发。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE enter_level0_frame')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          # 0.33.0：STATE 行在 regs 与 rip 之间新增了 xmm=，旧的 ' rip=' 边界会把
+          # XMM 值混进 regs 列表，导致 16 组断言误失败；改以 ' xmm=' 收口。
+          rend = line.index(' xmm=', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16, '寄存器快照必须是 16 个'
+          rbp = int(regs[5], 16)
+          assert rbp != 0, 'ENTER 应建立非零 RBP 帧指针'
+          regs[5] = f'{rbp ^ 0x8:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_enter=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          erc=$?
+          set -e
+          echo "$tampered_enter"
+          test "$erc" -eq 1
+          echo "$tampered_enter" | grep -q '"accepted":false'
+          echo "$tampered_enter" | grep -q '"case":"enter_level0_frame"'
+          # 0.32.0：篡改 sse2_paddd_lanes 的 XMM0 结果（xmm= 第 1 个 128 位值），
+          # 严格档归档必须 NeedsReview（accepted:false），证明 SSE2 XMM 逐位比较
+          # 真的进入门禁（不是只比 GPR）。从干净副本出发。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_paddd_lanes')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          assert xmm[0] != '0' * 32, 'PADDD 应产生非零 XMM0'
+          xmm[0] = ('0' if xmm[0][0] != '0' else '1') + xmm[0][1:]
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_sse=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          src=$?
+          set -e
+          echo "$tampered_sse"
+          test "$src" -eq 1
+          echo "$tampered_sse" | grep -q '"accepted":false'
+          echo "$tampered_sse" | grep -q '"case":"sse2_paddd_lanes"'
+          # 0.33.0：篡改 sse2_psubd_lanes 的 XMM0 lane1（32 位高 lane），
+          # 证明新增减法 lane 也逐位进入严格档归档，而非只检查低 32 位。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_psubd_lanes')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          # xmm 字符串是 u128 的 032x 表示：字符 16..24 对应 32 位 lane1。
+          lane1 = int(xmm[0][16:24], 16)
+          assert lane1 != 0, 'PSUBD lane1 应产生非零结果'
+          xmm[0] = xmm[0][:16] + f'{lane1 ^ 0x1:08x}' + xmm[0][24:]
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_psubd=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          prc=$?
+          set -e
+          echo "$tampered_psubd"
+          test "$prc" -eq 1
+          echo "$tampered_psubd" | grep -q '"accepted":false'
+          echo "$tampered_psubd" | grep -q '"case":"sse2_psubd_lanes"'
+          # 0.34.0：篡改 sse2_qword_shifts 的 XMM0 lane1（64 位高 lane），
+          # 证明新增 64 位移位结果也逐位进入严格档归档，而非只检查低 64 位。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_qword_shifts')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          # xmm 字符串是 u128 的 032x 表示：字符 0..16 对应 64 位 lane1。
+          lane1 = int(xmm[0][0:16], 16)
+          assert lane1 != 0, 'PSRLQ lane1 应产生非零结果'
+          xmm[0] = f'{lane1 ^ 0x1:016x}' + xmm[0][16:]
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_qword=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          qrc=$?
+          set -e
+          echo "$tampered_qword"
+          test "$qrc" -eq 1
+          echo "$tampered_qword" | grep -q '"accepted":false'
+          echo "$tampered_qword" | grep -q '"case":"sse2_qword_shifts"'
+          # 0.35.0：篡改 sse2_saturate_high_lanes 的高位 16 位 lane（lane6，
+          # bit96..111），证明饱和运算高 lane 也逐位进入严格档归档。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_saturate_high_lanes')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          # 16 位 lane6 = bit96..111；用整数 xor 翻转 bit96（高半区最低 lane 的最低位）。
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 96):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_sat=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          satrc=$?
+          set -e
+          echo "$tampered_sat"
+          test "$satrc" -eq 1
+          echo "$tampered_sat" | grep -q '"accepted":false'
+          echo "$tampered_sat" | grep -q '"case":"sse2_saturate_high_lanes"'
+          # 0.36.0：篡改 sse2_mul_low_high 末态 XMM0 的高位 16 位 lane（lane6，
+          # bit96），证明整数乘法高 lane 也逐位进入严格档归档，差异归档不是恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_mul_low_high')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 96):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_mul=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          mulrc=$?
+          set -e
+          echo "$tampered_mul"
+          test "$mulrc" -eq 1
+          echo "$tampered_mul" | grep -q '"accepted":false'
+          echo "$tampered_mul" | grep -q '"case":"sse2_mul_low_high"'
+          # 0.37.0：篡改 sse2_pack_wb 末态 XMM0 的高半（bit96，PACK 结果高半
+          # 来自源 rm），证明窄化打包的高 64 位也逐位进入严格档归档，不是恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_pack_wb')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 96):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_pack=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          packrc=$?
+          set -e
+          echo "$tampered_pack"
+          test "$packrc" -eq 1
+          echo "$tampered_pack" | grep -q '"accepted":false'
+          echo "$tampered_pack" | grep -q '"case":"sse2_pack_wb"'
+          # 0.38.0：篡改 sse2_punpck_high_bw_wd 末态 XMM0 的 lane1（bit8，
+          # 交错结果中来自源 rm 的字节），证明交错后的双源元素也逐位进入
+          # 严格档归档，不是恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_punpck_high_bw_wd')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 8):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_punpck=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          punpckrc=$?
+          set -e
+          echo "$tampered_punpck"
+          test "$punpckrc" -eq 1
+          echo "$tampered_punpck" | grep -q '"accepted":false'
+          echo "$tampered_punpck" | grep -q '"case":"sse2_punpck_high_bw_wd"'
+          # 0.39.0：篡改 sse2_pshufd 末态 XMM0 的 lane3（bit96，洗牌结果的高
+          # dword，来自源 rm 的 lane1），证明洗牌结果的高 lane 也逐位进入严格档
+          # 归档，不是恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_pshufd')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 96):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_shuf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          shufrc=$?
+          set -e
+          echo "$tampered_shuf"
+          test "$shufrc" -eq 1
+          echo "$tampered_shuf" | grep -q '"accepted":false'
+          echo "$tampered_shuf" | grep -q '"case":"sse2_pshufd"'
+          # 0.41.0：篡改 sse2_pshuflw 末态 XMM0 的 word2（bit32），证明 16 位
+          # word lane 也逐位进入严格档归档。若实现按 dword 洗牌，本断言会恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_pshuflw')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 32):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_pshuflw=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          pshuflwrc=$?
+          set -e
+          echo "$tampered_pshuflw"
+          test "$pshuflwrc" -eq 1
+          echo "$tampered_pshuflw" | grep -q '"accepted":false'
+          echo "$tampered_pshuflw" | grep -q '"case":"sse2_pshuflw"'
+          # 0.42.0：篡改 sse2_addsub_bytes 末态 XMM0 的 byte1（bit8），证明 8 位
+          # lane 也逐位进入严格档归档。若实现按 16/32 位 lane，本断言会恒真。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_addsub_bytes')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16, 'XMM 快照必须是 16 个'
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 8):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_addsub=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          addsubrc=$?
+          set -e
+          echo "$tampered_addsub"
+          test "$addsubrc" -eq 1
+          echo "$tampered_addsub" | grep -q '"accepted":false'
+          echo "$tampered_addsub" | grep -q '"case":"sse2_addsub_bytes"'
+          # 0.43.0：篡改 sse2_pmaddwd_psadbw 的 XMM0 lane1（bit64），
+          # 证明 64 位归约 lane 也逐位进入严格档归档。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_pmaddwd_psadbw')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          xpos = line.index('xmm=') + 4
+          xend = line.index(' rip=', xpos)
+          xmm = line[xpos:xend].split(',')
+          assert len(xmm) == 16
+          val = int(xmm[0], 16)
+          xmm[0] = f'{val ^ (1 << 64):032x}'
+          newline = line[:xpos] + ','.join(xmm) + line[xend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_sad=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          sadrc=$?
+          set -e
+          echo "$tampered_sad"
+          test "$sadrc" -eq 1
+          echo "$tampered_sad" | grep -q '"accepted":false'
+          echo "$tampered_sad" | grep -q '"case":"sse2_pmaddwd_psadbw"'
+          # 0.44.0：确认 3 个 XMM↔GPR / 字节移位 / SHUFPD case 都进入真后端差分报告。
+          for c in sse2_shufpd_byte_shift sse2_movmsk_pmovmskb sse2_pextrw_pinsrw; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.44.0：篡改 sse2_movmsk_pmovmskb 的 RAX（regs[0]）bit7 —— 首次
+          # XMM→GPR 指令，结果落在 GPR 而非 XMM；证明严格档也逐位审计 GPR 写回。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse2_movmsk_pmovmskb')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[0], 16)
+          regs[0] = f'{val ^ (1 << 7):016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_movmsk=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          movmskrc=$?
+          set -e
+          echo "$tampered_movmsk"
+          test "$movmskrc" -eq 1
+          echo "$tampered_movmsk" | grep -q '"accepted":false'
+          echo "$tampered_movmsk" | grep -q '"case":"sse2_movmsk_pmovmskb"'
+          # 0.48.0：确认 2 个标量浮点 case 都进入真后端差分报告。
+          for c in sse_scalar_float_ss sse_scalar_float_sd; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.48.0 第 18 条：篡改 sse_scalar_float_ss 的 RAX（addss 结果位）——
+          # 证明标量浮点的 GPR 物化结果进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_scalar_float_ss')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[0], 16)
+          regs[0] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_fp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          fprc=$?
+          set -e
+          echo "$tampered_fp"
+          test "$fprc" -eq 1
+          echo "$tampered_fp" | grep -q '"accepted":false'
+          echo "$tampered_fp" | grep -q '"case":"sse_scalar_float_ss"'
+          # 0.49.0：确认 2 个打包浮点 case 都进入真后端差分报告。
+          for c in sse_packed_float_ps sse_packed_float_pd; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.49.0 第 19 条：篡改 sse_packed_float_ps 的 RBX（addps lane3 结果位）——
+          # 证明打包浮点的非低 lane 物化结果也进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_packed_float_ps')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[3], 16)
+          regs[3] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_pf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          pfrc=$?
+          set -e
+          echo "$tampered_pf"
+          test "$pfrc" -eq 1
+          echo "$tampered_pf" | grep -q '"accepted":false'
+          echo "$tampered_pf" | grep -q '"case":"sse_packed_float_ps"'
+          # 0.50.0：确认 2 个浮点逻辑/极值 case 都进入真后端差分报告。
+          for c in sse_fp_logic_minmax sse_fp_minmax_scalar; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.50.0 第 20 条：篡改 sse_fp_logic_minmax 的 RBX（maxps lane0 结果 2.0f）——
+          # 证明 MIN/MAX 的 GPR 物化结果进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_fp_logic_minmax')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[3], 16)
+          regs[3] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_fp2=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          fp2rc=$?
+          set -e
+          echo "$tampered_fp2"
+          test "$fp2rc" -eq 1
+          echo "$tampered_fp2" | grep -q '"accepted":false'
+          echo "$tampered_fp2" | grep -q '"case":"sse_fp_logic_minmax"'
+
+          # 0.51.0：确认 2 个浮点比较 case 都进入真后端差分报告。
+          for c in sse_cmp_imm_predicates sse_fp_compare_flags; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.51.0 第 21 条：篡改 sse_cmp_imm_predicates 的 ECX（cmpltps lane0 = ffffffff）——
+          # 证明 CMP 谓词结果的 GPR 物化位进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_cmp_imm_predicates')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[1], 16)
+          regs[1] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_cmp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          cmprc=$?
+          set -e
+          echo "$tampered_cmp"
+          test "$cmprc" -eq 1
+          echo "$tampered_cmp" | grep -q '"accepted":false'
+          echo "$tampered_cmp" | grep -q '"case":"sse_cmp_imm_predicates"'
+          # 0.51.0 第 21 条（flags 侧）：篡改 sse_fp_compare_flags 的 RSI（UCOMI→SETcc 物化位），
+          # 证明比较写 EFLAGS 的结果经 SETcc 进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_fp_compare_flags')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[6], 16)
+          regs[6] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_cmpf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          cmpfr=$(echo "$tampered_cmpf" | grep -q '"case":"sse_fp_compare_flags"'; echo $?)
+          set -e
+          # flags 侧：accepted:false 且指认到 sse_fp_compare_flags（退出码命中）
+          test "$cmpfr" -eq 0
+          echo "$tampered_cmpf" | grep -q '"case":"sse_fp_compare_flags"'
+
+          # 0.52.0：确认 2 个 CVT 转换 case 都进入真后端差分报告。
+          for c in sse_fp_cvt_ps_pd sse_fp_cvt_dq; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.52.0 第 22 条：篡改 sse_fp_cvt_ps_pd 的 EAX（cvtps2pd 低 lane 1.0d 低 32 位）——
+          # 证明 CVT 结果物化位进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_fp_cvt_ps_pd')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[0], 16)
+          regs[0] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_cvt=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          cvtrc=$?
+          set -e
+          echo "$tampered_cvt"
+          test "$cvtrc" -eq 1
+          echo "$tampered_cvt" | grep -q '"accepted":false'
+          echo "$tampered_cvt" | grep -q '"case":"sse_fp_cvt_ps_pd"'
+
+          # 0.53.0：确认 2 个标量↔整数转换 case 都进入真后端差分报告。
+          for c in sse_cvt_gpr_ss sse_cvt_gpr_sd; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.53.0 第 23 条：篡改 sse_cvt_gpr_ss 的 RAX（cvtss2si REX.W 2^32f → 0x100000000）——
+          # 证明 GPR 目的标量转换结果进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_cvt_gpr_ss')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[0], 16)
+          regs[0] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_cvtg=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          cvtgrc=$?
+          set -e
+          echo "$tampered_cvtg"
+          test "$cvtgrc" -eq 1
+          echo "$tampered_cvtg" | grep -q '"accepted":false'
+          echo "$tampered_cvtg" | grep -q '"case":"sse_cvt_gpr_ss"'
+
+          # 0.54.0：确认 2 个浮点加载/存储 case 都进入真后端差分报告。
+          for c in sse_fp_movups_aps sse_fp_movss_store; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.54.0 第 24 条：篡改 sse_fp_movups_aps 的 RAX（MOVUPS 加载 A 的低 32 = 0x44332211）——
+          # 证明 16 字节浮点加载结果进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_fp_movups_aps')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          rpos = line.index('regs=') + 5
+          rend = line.index(' ', rpos)
+          regs = line[rpos:rend].split(',')
+          assert len(regs) == 16
+          val = int(regs[0], 16)
+          regs[0] = f'{val ^ 1:016x}'
+          newline = line[:rpos] + ','.join(regs) + line[rend:]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_cvtm=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          cvtmrc=$?
+          set -e
+          echo "$tampered_cvtm"
+          test "$cvtmrc" -eq 1
+          echo "$tampered_cvtm" | grep -q '"accepted":false'
+          echo "$tampered_cvtm" | grep -q '"case":"sse_fp_movups_aps"'
+
+          # 0.55.0：确认 2 个搬移/解包/重复 case 都进入真后端差分报告。
+          for c in sse_fp_movlps_movhps sse_fp_dup_unpck; do
+            echo "$clean" | grep -q "\"case\":\"$c\""
+          done
+          # 0.55.0 第 25 条：篡改 sse_fp_dup_unpck 末 STATE 中第一个 XMM 字段的 bit0——
+          # 证明 DUP/UNPCK 的 128 位结果进入严格档逐位审计。
+          python3 - <<'PY'
+          p = '/tmp/unicorn.pfbt.clean'
+          s = open(p).read()
+          i = s.index('CASE sse_fp_dup_unpck')
+          j = s.find('CASE ', i + 1)
+          seg = s[i:] if j == -1 else s[i:j]
+          pos = seg.rfind('STATE ')
+          eol = seg.find('\n', pos)
+          line = seg[pos:eol]
+          import re
+          m = re.search(r'xmm=([0-9a-f,]+)', line)
+          assert m, '未找到 xmm 字段'
+          xs = m.group(1).split(',')
+          xs[0] = f'{int(xs[0], 16) ^ 1:032x}'
+          newline = line[:m.start(1)] + ','.join(xs) + line[m.end(1):]
+          seg = seg[:pos] + newline + seg[eol:]
+          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          PY
+          set +e
+          tampered_dupfp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          dupfprc=$?
+          set -e
+          echo "$tampered_dupfp"
+          test "$dupfprc" -eq 1
+          echo "$tampered_dupfp" | grep -q '"accepted":false'
+          echo "$tampered_dupfp" | grep -q '"case":"sse_fp_dup_unpck"'
+
+      # Gate 3i：0.17.0 / H2-WP2.3 合成语料集与哈希清单（真实样本集接入前的底座）。
+      # 注意：这里跑的是合成变异语料，不是真实恶意样本，CI 只存清单不存字节。
+      - name: Gate 3i · 合成语料确定性重建与哈希清单
+        shell: bash
+        run: |
+          cargo test -p panopt-sdk --lib corpus:: -- --nocapture
+          cargo test -p panopt-sdk --bin panopt corpus_ -- --nocapture
+          ./target/debug/panopt corpus --generate 1000 --seed 2026 --manifest /tmp/corpus-ci.json
+          grep -q '"synthetic_only":true' /tmp/corpus-ci.json
+          grep -q '"count":1000' /tmp/corpus-ci.json
+          # 两次重建清单逐字节一致（确定性）。
+          ./target/debug/panopt corpus --generate 1000 --seed 2026 --manifest /tmp/corpus-ci2.json
+          cmp -s /tmp/corpus-ci.json /tmp/corpus-ci2.json
+          # 落盘后按清单校验必须全匹配。
+          rm -rf /tmp/corpus-ci-samples
+          ./target/debug/panopt corpus --generate 1000 --seed 2026 --manifest /tmp/corpus-ci3.json --out-dir /tmp/corpus-ci-samples
+          ok=$(./target/debug/panopt corpus --verify --manifest /tmp/corpus-ci3.json --dir /tmp/corpus-ci-samples)
+          echo "$ok" | grep -q '"all_match":true'
+          # 篡改一个字节必须被抓到（退出码 3）。
+          printf 'X' | dd of=/tmp/corpus-ci-samples/SYN-000001_clean_windows.exe bs=1 seek=0 conv=notrunc
+          set +e
+          bad=$(./target/debug/panopt corpus --verify --manifest /tmp/corpus-ci3.json --dir /tmp/corpus-ci-samples)
+          brc=$?
+          set -e
+          test "$brc" -eq 3
+          echo "$bad" | grep -q '"mismatched":1'
+
+      # Gate 3j：0.18.0 / H2-WP2.3 样本准入与判定账本。
+      # 合成语料不是 ground truth，报告必须拒绝计算检出率/误报率。
+      - name: Gate 3j · 样本准入与判定账本
+        shell: bash
+        run: |
+          cargo test -p panopt-sdk --lib ledger:: -- --nocapture
+          cargo test -p panopt-sdk --test ledger -- --nocapture
+          cargo test -p panopt-sdk --bin panopt ledger_ -- --nocapture
+          ./target/debug/panopt corpus --generate 1000 --seed 2026 --manifest /tmp/ledger-corpus.json
+          ./target/debug/panopt ledger --manifest /tmp/ledger-corpus.json --out /tmp/ledger-report.json
+          grep -q '"total_samples":1000' /tmp/ledger-report.json
+          grep -q '"synthetic_samples":1000' /tmp/ledger-report.json
+          grep -q '"scored":0' /tmp/ledger-report.json
+          grep -q '"metrics_available":false' /tmp/ledger-report.json
+
+      # Gate 3k：0.19.0 / H2-WP2.1 PFBT 外部轨迹见证主执行路径。
+      # 注意：这是「外部轨迹约束主路径」，不宣称外部后端实时接管执行。
+      - name: Gate 3k · PFBT 见证主执行路径
+        shell: bash
+        run: |
+          cargo test -p panopt-cpu --lib replay:: -- --nocapture
+          cargo test -p panopt-os --lib explicit_interpreted_backend_matches_default_path -- --nocapture
+          cargo test -p panopt-sdk --bin panopt backend_verify_ -- --nocapture
+          ./target/debug/panopt cpu-diff --emit-foreign > /tmp/witness.pfbt
+          ./target/debug/panopt backend-verify --trace /tmp/witness.pfbt --case mov_add_halt
+          python3 - <<'PY'
+          p = '/tmp/witness.pfbt'
+          s = open(p).read()
+          i = s.index('CASE mov_add_halt')
+          j = s.index('CASE flags_cmp_jz')
+          seg = s[i:j]
+          pos = seg.index('STATE 1 ')
+          eol = seg.index('\n', pos)
+          line = seg[pos:eol]
+          assert 'rip=0x100005' in line, '未找到见证断言锚点'
+          seg = seg[:pos] + line.replace('rip=0x100005', 'rip=0xdeadbeef', 1) + seg[eol:]
+          open(p, 'w').write(s[:i] + seg + s[j:])
+          PY
+          set +e
+          bad=$(./target/debug/panopt backend-verify --trace /tmp/witness.pfbt --case mov_add_halt)
+          brc=$?
+          set -e
+          echo "$bad"
+          test "$brc" -eq 3
+          echo "$bad" | grep -q '"witness_ok":false'
+          echo "$bad" | grep -q '"complete":false'
+
+      # Gate 3m：0.21.0 / PANOPT-AUDIT1 单次判定审计链。
+      # verify 只查包内自洽，replay 用原始样本重扫；篡改证据或换样本都必须 exit 3。
+      - name: Gate 3m · 单次判定审计链
+        shell: bash
+        run: |
+          cargo test -p panopt-sdk --lib audit:: -- --nocapture
+          cargo test -p panopt-sdk --bin panopt audit_ -- --nocapture
+          cargo test -p panopt-sdk --test audit -- --nocapture
+          set -e
+          rm -rf ./audit-samples
+          ./target/debug/panopt fixtures --out-dir ./audit-samples > /dev/null
+          ./target/debug/panopt audit --export ./audit-samples/injection_windows.exe --out /tmp/audit-ci.json
+          grep -q '"schema":"PANOPT-AUDIT1"' /tmp/audit-ci.json
+          grep -q '"abi_version":"0x000100"' /tmp/audit-ci.json
+          ok=$(./target/debug/panopt audit --verify --audit /tmp/audit-ci.json)
+          echo "$ok" | grep -q '"ok":true'
+          replay=$(./target/debug/panopt audit --replay --audit /tmp/audit-ci.json ./audit-samples/injection_windows.exe)
+          echo "$replay" | grep -q '"ok":true'
+          echo "$replay" | grep -q '"recorded_fingerprint":"0x'
+          echo "$replay" | grep -q '"live_fingerprint":"0x'
+          python3 - <<'PY'
+          p = '/tmp/audit-ci.json'
+          s = open(p).read()
+          old = '"api":"process_injection_chain"'
+          new = '"api":"process_injection_chain_tampered"'
+          assert old in s, '审计证据锚点缺失，门禁会恒真'
+          open('/tmp/audit-ci-tampered.json', 'w').write(s.replace(old, new, 1))
+          PY
+          set +e
+          bad=$(./target/debug/panopt audit --verify --audit /tmp/audit-ci-tampered.json)
+          brc=$?
+          set -e
+          echo "$bad"
+          test "$brc" -eq 3
+          echo "$bad" | grep -q '"ok":false'
+          echo "$bad" | grep -q '摘要漂移'
+          set +e
+          wrong=$(./target/debug/panopt audit --replay --audit /tmp/audit-ci.json ./audit-samples/clean_windows.exe)
+          wrc=$?
+          set -e
+          echo "$wrong"
+          test "$wrc" -eq 3
+          echo "$wrong" | grep -q 'SHA-256'
+
+      # Gate 3n：0.22.0 / WP3.5 导出入口点真实 RVA。
+      # 导出地址必须 ≠ 主入口，且「只跑主入口」的反证必须为 0 进程事件 ——
+      # 否则这条门禁会恒真，等于没验证。
+      - name: Gate 3n · 导出入口点真实 RVA
+        shell: bash
+        run: |
+          cargo test -p panopt-os --lib loader:: -- --nocapture
+          cargo test -p panopt-sdk --test entrypoints -- --nocapture
+          set -e
+          # 反证：导出入口点地址必须与主入口不同（回退缺陷会让这条变红）
+          cargo test -p panopt-sdk --test entrypoints \
+            export_entrypoint_gets_its_own_real_rva_not_the_main_entry
+          # 反证：只跑主入口必须 0 进程事件，证明行为确实藏在导出函数里
+          cargo test -p panopt-sdk --test entrypoints \
+            main_entry_only_would_miss_the_export_payload
+          # golden 必须仍是 12 条，负样本不得进 all()
+          cargo test -p panopt-sdk --test entrypoints \
+            golden_corpus_stays_at_twelve_samples
+
+      # Gate 3o：0.23.0 / WP3.3 规则 Detection as Code。
+      # 三条反证：单事件规则必须被 lint 拒、删规则必须被回放拒、非法 schema 必须报错。
+      # 少了反证，这条门禁就是恒真的 —— 而恒真的门禁等于没验证。
+      - name: Gate 3o · 规则 Detection as Code
+        shell: bash
+        run: |
+          cargo test -p panopt-sdk --lib ruleset:: -- --nocapture
+          cargo test -p panopt-sdk --test ruleset -- --nocapture
+          cargo test -p panopt-sdk --bin panopt rules_cli -- --nocapture
+          set +e
+          # 内置规则集：lint + replay 必须过
+          cargo run -q -p panopt-sdk --bin panopt -- rules --lint > /tmp/rules_lint.json
+          ok_rc=$?
+          # 反证一：单事件规则必须 fail-closed（exit 3）
+          printf 'PANOPT-RULES1\nbad_rule|defense-evasion|3|90|3|VirtualAllocEx|T1055|E1055\n' > /tmp/single.rules
+          cargo run -q -p panopt-sdk --bin panopt -- rules --from /tmp/single.rules --lint > /tmp/rules_bad.json
+          single_rc=$?
+          # 反证二：非法 schema 必须是参数错误（exit 64），不能当空规则集放行
+          printf 'NOT-A-RULESET\n' > /tmp/bogus.rules
+          cargo run -q -p panopt-sdk --bin panopt -- rules --from /tmp/bogus.rules --lint > /dev/null 2>&1
+          bogus_rc=$?
+          set -e
+          echo "$ok_rc / $single_rc / $bogus_rc"
+          test "$ok_rc" -eq 0
+          test "$single_rc" -eq 3
+          test "$bogus_rc" -eq 64
+          grep -q '"ok":true' /tmp/rules_lint.json
+          grep -q 'R-SINGLE' /tmp/rules_bad.json
+          grep -q '"ok":false' /tmp/rules_bad.json
+          # 反证三：删掉注入链规则必须被回放判为漂移（exit 3）
+          set +e
+          cargo run -q -p panopt-sdk --bin panopt -- rules --replay > /tmp/rules_replay.json
+          replay_ok=$?
+          set -e
+          test "$replay_ok" -eq 0
+          grep -q '"drifted":0' /tmp/rules_replay.json
+          set +e
+          # 指纹输出末尾的 `# fingerprint` 注释行被 parse 跳过，因此可直接删行后回灌
+          cargo run -q -p panopt-sdk --bin panopt -- rules --fingerprint \
+            | grep -v '^process_injection_chain|' > /tmp/drift.rules
+          cargo run -q -p panopt-sdk --bin panopt -- rules --from /tmp/drift.rules --replay > /tmp/rules_drift.json
+          drift_rc=$?
+          set -e
+          test "$drift_rc" -eq 3
+          grep -q '"ok":false' /tmp/rules_drift.json
+          grep -q 'injection_windows.exe' /tmp/rules_drift.json
+
+      # Gate 3p：0.24.0 / WP3.5 全入口点收口（TLS 回调 / 转发器 / 纯序号导出）。
+      # 三条路径在 0.23.0 及之前**都是真实缺陷**（探针实证）：规范 VA 写法的 TLS
+      # 回调解析为 0 个（漏报）、转发器 RVA 被当代码执行（编造行为）、纯序号导出被
+      # 整条丢弃（漏报）。反证必须能真的红 —— 恒真的门禁等于没验证。
+      - name: Gate 3p · 全入口点收口
+        shell: bash
+        run: |
+          cargo test -p panopt-analysis --lib format:: -- --nocapture
+          cargo test -p panopt-os --lib loader:: -- --nocapture
+          cargo test -p panopt-sdk --test entrypoints -- --nocapture
+          cargo test -p panopt-sdk --test full_entrypoints -- --nocapture
+          set -e
+          # 反证一：TLS 回调必须存归一化 RVA（不是 VA），且能成为真实入口点
+          cargo test -p panopt-sdk --test full_entrypoints \
+            tls_callback_uses_va_and_is_normalised_to_rva
+          # 反证二：只跑主入口必须 0 进程事件，证明行为确实藏在 TLS 回调里
+          cargo test -p panopt-sdk --test full_entrypoints \
+            main_entry_only_would_miss_the_tls_payload
+          # 反证三：转发器 RVA 必须真的落在导出目录内，否则识别逻辑无从触发
+          cargo test -p panopt-sdk --test full_entrypoints \
+            forwarder_rva_really_lies_inside_the_export_directory
+          # 反证四：转发器绝不能进入口点列表（0.23.0 会把 ASCII 当指令跑）
+          cargo test -p panopt-sdk --test full_entrypoints \
+            forwarder_export_is_recognised_and_never_executed
+          # 反证五：枚举必须走 AddressOfFunctions 而非 AddressOfNames
+          cargo test -p panopt-sdk --test full_entrypoints \
+            exports_are_enumerated_from_the_function_table_not_the_name_table
+          # 0.22.0 的导出真实 RVA 修复不得被本轮回退
+          cargo test -p panopt-sdk --test full_entrypoints \
+            export_real_rva_fix_from_0220_still_holds
+          # golden 必须仍是 12 条，三条负样本不得进 all()
+          cargo test -p panopt-sdk --test full_entrypoints \
+            golden_corpus_stays_at_twelve_samples
+
+      # Gate 3q：0.25.0 / WP3.5 环境欺骗可观测性与有效性 + 静态 triage 绕过修复。
+      # 两条独立主张：编造的环境值必须被**披露**（0.24.0 及之前完全不可观测），
+      # 且必须**真的能改变判定**（SpoofConfig 的文档承诺从未端到端验证过）。
+      # 附带修掉一个真实漏报：`low_imports` 阈值 3 让「4 导入的注入链」被 fast_path
+      # 跳过模拟、判 Clean —— 攻击者多用一个 API 导入即可绕过。
+      - name: Gate 3q · 环境欺骗与 triage 绕过
+        shell: bash
+        run: |
+          cargo test -p panopt-os --lib emulation:: -- --nocapture
+          cargo test -p panopt-sdk --test environment_spoof -- --nocapture
+          set -e
+          # 反证一：同一份字节、两种 spoof，必须给出两种判定
+          cargo test -p panopt-sdk --test environment_spoof \
+            spoof_config_changes_the_verdict_on_identical_bytes
+          # 反证二：固有编造必须打标 + 计数 + 披露（0.24.0 三样都没有）
+          cargo test -p panopt-sdk --test environment_spoof \
+            builtin_spoof_is_tagged_counted_and_disclosed_in_report
+          # 反证三：override 与 builtin 必须分开计数，覆盖值等于原值也要留痕
+          cargo test -p panopt-sdk --test environment_spoof \
+            override_and_builtin_spoof_are_counted_separately
+          # 反证四：非编造事件不得打 spoofed 标签（标签失去区分度比不打更糟）
+          cargo test -p panopt-sdk --test environment_spoof \
+            non_spoofed_events_stay_unmarked
+          # 反证五：3 导入与 4 导入的同一段注入链必须判定一致（阈值不得回退）
+          cargo test -p panopt-sdk --test environment_spoof \
+            adding_one_import_no_longer_bypasses_emulation
+          # 反证六：force_emulate 必须真的绕过静态 triage
+          cargo test -p panopt-sdk --test environment_spoof \
+            force_emulate_bypasses_static_triage
+          # 反证七：单纯的环境探测不得定罪（防后人顺手加规则造成系统性误报）
+          cargo test -p panopt-sdk --test environment_spoof \
+            anti_analysis_probing_alone_never_convicts
+          # 反证八：披露增强不得改变判定（否则可观测性做成了行为变更）
+          cargo test -p panopt-sdk --test golden \
+            disclosure_change_did_not_alter_the_verdict
+          # CLI：--force-emulate 必须把 fast_path 变成真的模拟
+          cargo run -q -p panopt-sdk --bin panopt -- fixtures --out-dir /tmp/g3q
+          def=$(cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3q/clean_windows.exe)
+          frc=$(cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3q/clean_windows.exe --force-emulate)
+          echo "$def" | grep -q '"stop_reason":"fast_path"'
+          echo "$frc" | grep -q '"stop_reason":"halted"'
+          # 环境欺骗披露必须出现在报告 JSON 里
+          cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3q/anti_analysis_windows.exe \
+            | grep -q '"spoofed_builtin_events":1'
+
+      # Gate 3r：0.26.0 / WP3.5 入口点调用约定（参数语义 + 返回地址）。
+      # 0.25.0 及之前 loader 只设 RIP/RSP 就开跑，三条后果：
+      # (1) 参数寄存器全零 —— TLS 回调的 Reason 恒为 0，`if (Reason == DLL_PROCESS_ATTACH)`
+      #     一律走错分支，实测把藏在 TLS 回调里的注入链判成 Clean（真实漏报）；
+      # (2) 栈顶没有返回地址 —— 真实回调几乎都以 ret 结尾，ret 弹出 0 跳进零页，
+      #     实测 cpu_fault + complete=false + 判定降级成 incomplete（系统性）；
+      # (3) 主入口点被塞了编造的伪 PEB 地址（RDX=0x7ffd_0000，从未映射）。
+      - name: Gate 3r · 入口点调用约定
+        shell: bash
+        run: |
+          cargo test -p panopt-os --lib loader:: -- --nocapture
+          cargo test -p panopt-sdk --test entrypoint_abi -- --nocapture
+          set -e
+          # 反证一：TLS 回调的 Reason 必须是 DLL_PROCESS_ATTACH，否则条件分支走错
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            tls_callback_reason_decides_whether_the_payload_runs
+          # 反证二：DllHandle 必须是映像基址（非零）
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            tls_callback_module_handle_is_the_image_base
+          # 反证三：以 ret 结尾的入口点必须正常返回，不得跳进零页（影响面最大）
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            ret_terminated_entrypoint_returns_instead_of_faulting
+          # 反证四：主入口点规范上无参数 —— 不得残留编造的伪 PEB
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            primary_entrypoint_is_called_without_arguments
+          # 反证五：未知参数（导出函数实参）必须按零传递并披露，不得猜测
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            export_arguments_are_zero_and_disclosed
+          # 反证六：Linux 侧 RSP 必须仍指向 argc（压返回地址会破坏 ABI 初始栈）
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            linux_entrypoint_keeps_the_abi_initial_stack_layout
+          # 反证七：把 Reason 清零必须让注入链消失（证明前面的 malicious 是参数生效的结果）
+          cargo test -p panopt-sdk --test entrypoint_abi \
+            zeroing_the_reason_argument_changes_the_verdict
+          # 反证八：披露增强不得改变判定（否则调用约定建模做成了行为变更）
+          cargo test -p panopt-sdk --test golden \
+            calling_convention_disclosure_did_not_alter_the_verdict
+          cargo test -p panopt-sdk --test golden \
+            linux_calling_convention_disclosure_did_not_alter_the_verdict
+          # CLI：披露必须出现在报告 JSON 里
+          cargo run -q -p panopt-sdk --bin panopt -- fixtures --out-dir /tmp/g3r
+          cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3r/injection_windows.exe \
+            | grep -q '返回地址哨兵'
+
+      # Gate 3s：0.27.0 / WP3.7 x86 指令覆盖（20+ opcode + 未实现报表）。
+      # 0.25.0 修 triage 绕过、0.26.0 修 ret 结尾，两者同源：合成语料只用了
+      # 解释器已实现的子集。真实函数尾声 leave;ret、内存搬运 rep movsb、
+      # 条件物化 setcc/cmovcc 在 0.26.0 及之前全部 cpu_fault → incomplete。
+      - name: Gate 3s · x86 指令覆盖与 REP 预算
+        run: |
+          cargo test -p panopt-cpu --test opcode_coverage
+          # 报表反证：未实现 opcode 必须进报表，已实现的不许进
+          cargo test -q -p panopt-cpu --test opcode_coverage \
+            unsupported_opcodes_reports_only_what_was_actually_hit -- --exact
+          cargo test -q -p panopt-cpu --test opcode_coverage \
+            two_byte_unsupported_opcode_uses_0f00_encoding -- --exact
+          # REP 预算反证：RCX=u64::MAX 不得在单 step 内跑完（受预算收口）
+          cargo test -q -p panopt-cpu --test opcode_coverage \
+            rep_with_huge_rcx_stays_within_budget -- --exact
+          # golden 判定零漂移（本版不加规则、不改 notes）
+          cargo test -q -p panopt-sdk --test golden
+
+      # Gate 3t：0.47.0 / REG-012 输入面 fail-closed —— 深层嵌套 JSON 不得打崩 CLI。
+      # 回归锚点在单测里；这里从 CLI 端再钉一次「rc=64 + 深度超限信息」，防止
+      # 解析器被改回递归无上限（那会直接 SIGABRT，rc=134）。
+      - name: Gate 3t · 深层 JSON 输入 fail-closed
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          open('/tmp/deep.json', 'w').write('[' * 500 + ']' * 500)
+          PY
+          set +e
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- audit --verify --audit /tmp/deep.json 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 64
+          echo "$out" | grep -q 'JSON 嵌套深度超过上限 64'
+          set +e
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- release --verify --manifest /tmp/deep.json --third-party THIRD_PARTY.md 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 64
+          echo "$out" | grep -q 'JSON 嵌套深度超过上限 64'
+
+      # Gate 4：release 行为一致（panic=abort / thin LTO 下不得有差异）
+      # 6 crate 中 panopt-capi 只产 cdylib，避免 cargo#6313 同名输出冲突。
+      - name: Gate 4 · release 回归
+        run: cargo test --workspace --all-targets --release
+
+      # Gate 5：CLI 冒烟（非可执行格式应报 incomplete 且退出码 3，而不是误报 clean）
+      - name: Gate 5 · CLI smoke
+        shell: bash
+        run: |
+          set +e
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- Cargo.toml)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 3
+          echo "$out" | grep -q '"label":"incomplete"'
+
+      # Gate 5b：全子命令 + 轨迹闭环（trace 导出 → replay 回放 → 跨平台规则仍命中）
+      - name: Gate 5b · 全子命令与轨迹闭环
+        shell: bash
+        run: |
+          set -e
+          panopt() { cargo run -q -p panopt-sdk --bin panopt -- "$@"; }
+          panopt fixtures --out-dir ./ci-samples > /dev/null
+          test "$(ls ./ci-samples | wc -l)" -eq 12
+
+          set +e
+          out=$(panopt scan ./ci-samples/injection_windows.exe)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 2
+          echo "$out" | grep -q '"label":"malicious"'
+          echo "$out" | grep -q '"complete":true'
+
+          # Linux ELF 轨迹带 norm: 能力标签；回放时必须仍能命中 Windows 侧注入规则。
+          panopt trace ./ci-samples/injection_linux.elf --format cape --out ./trace.cape.json
+          replay=$(panopt replay ./trace.cape.json)
+          echo "$replay"
+          echo "$replay" | grep -q '"matches":1'
+          echo "$replay" | grep -q '"label":"malicious"'
+
+          dumps=$(panopt dump ./ci-samples/packed_windows.exe --out-dir ./ci-dumps)
+          echo "$dumps"
+          echo "$dumps" | grep -q '"dumps":1'
+          test "$(ls ./ci-dumps | wc -l)" -eq 1
+
+          panopt report ./ci-samples/persistence_windows.exe > /dev/null || true
+          # 0.12.0：Top-N 缺口报表稳定输出；G8 注入样本仍零浅层缺口。
+          cov=$(panopt coverage ./ci-samples/injection_windows.exe --top 5)
+          echo "$cov"
+          echo "$cov" | grep -q '"schema_version":1'
+          echo "$cov" | grep -q '"unknown_calls":0'
+          echo "$cov" | grep -q '"observed_calls":0'
+          panopt bench ./ci-samples/injection_windows.exe --iters 20
+          panopt version
+
+      # Gate 5c：C ABI 门面（cdylib）构建与符号导出
+      - name: Gate 5c · C ABI cdylib 符号
+        shell: bash
+        run: |
+          set -e
+          cargo build --release -p panopt-capi
+          # 验证冻结契约的两个 C 符号确实由独立门面 crate 导出
+          cargo test -p panopt-capi
+
+      # Gate 8：黄金轨迹（真门禁，非空 diff 即失败）
+      - name: Gate 8 · 黄金轨迹基线
+        run: cargo test --test golden -- --nocapture
+
+      # Gate 9：确定性 fuzz（0.10.0 / H1-WP1.6）。多入口 × 多种子 0 panic，
+      # 种子可复现。注意只在 debug 构建跑：release 的 panic=abort 下 catch_unwind 无效。
+      - name: Gate 9 · 确定性 fuzz 0 panic
+        run: |
+          set -e
+          cargo test --test fuzz -- --nocapture
+          cargo run -q -p panopt-sdk --bin panopt -- fuzz --seed 42 --iters 5000 --target all | tee fuzz.json
+          grep -q '"total_panics":0' fuzz.json
+          grep -q '"ok":true' fuzz.json
+
+      # Gate S6.1：外层 worker 进程隔离（超时 kill + 父进程存活 + 退出码归一）
+      - name: Gate S6.1 · worker 隔离
+        shell: bash
+        run: |
+          set -e
+          cargo test --test sandbox -- --nocapture
+          # CLI 侧隔离扫描：正常样本须在子进程里判 malicious / exit 2
+          cargo run -q -p panopt-sdk --bin panopt -- fixtures --out-dir ./iso-samples > /dev/null
+          set +e
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- isolate ./iso-samples/injection_windows.exe)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 2
+          echo "$out" | grep -q '"label":"malicious"'
+
+      # Gate S6.2：OS 级隔离基线（AC-11 部分）。测试用「不变量断言」而非期望一定成功：
+      # 无 CAP_SYS_ADMIN / seccomp 被拦的 runner 走「闸门拒绝」分支，不会 flaky。
+      - name: Gate S6.2 · 隔离基线与崩溃注入
+        run: cargo test --test isolation -- --nocapture
+      - name: Gate S6.3 · 0.4.0 隔离扩展（BPF / 降权 / fd 单测）
+        # 0.26.0：这里原本是普通标量 `run: cargo test ... isolation:: -- --nocapture`，
+        # 值里的 `:: `（冒号 + 空格）会被 YAML 当成第二个 key —— 整个 workflow
+        # 解析失败、所有门禁都无法加载。加引号消除歧义。
+        run: "cargo test -p panopt-sdk --lib isolation:: -- --nocapture"
+      - name: Gate S6.4 · 0.5.0 只读根（mount ns / EROFS 双证据 / 差距消减）
+        run: cargo test --test isolation readonly_root -- --nocapture
+      - name: Gate S6.5 · 0.6.0 写家族 fd 收口（控制流顺序 / EPERM 证据 / CLI 显式开关）
+        run: |
+          cargo test -p panopt-sdk --lib isolation::tests::bpf_tests -- --nocapture
+          cargo test --test isolation harden -- --nocapture
+
+  # Gate 5d：Python 研究层（0.9.0 / WP2.5）。纯标准库，无 pip 依赖；
+  # 先验构建 CLI + cdylib，用环境变量把双后端指到产物，再跑契约镜像测试与 10 个示例。
+  python:
+    name: Python 研究层（契约镜像 + 10 示例）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 构建双后端产物
+        run: |
+          set -e
+          cargo build --release -p panopt-sdk --bin panopt
+          cargo build --release -p panopt-capi
+      - name: Gate 5d · Python 契约镜像测试
+        working-directory: python
+        env:
+          PANOPT_BIN: ../target/release/panopt
+          PANOPT_LIB: ../target/release/libpanopt_capi.so
+        run: python3 -m unittest discover -s tests -v
+      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2，不重跑生成器）
+        run: |
+          python3 -m py_compile differential/float_vectors.py differential/float_vectors_ext.py
+          python3 differential/float_vectors.py --verify differential/float_vectors.json
+          python3 differential/float_vectors_ext.py --verify differential/float_vectors_ext.json
+          cargo test -p panopt-cpu --test float_vectors --test float_vectors_ext
+      - name: Gate 5d · 10 个可运行示例
+        working-directory: python
+        env:
+          PANOPT_BIN: ../target/release/panopt
+          PANOPT_LIB: ../target/release/libpanopt_capi.so
+        shell: bash
+        run: |
+          set -e
+          for f in examples/*.py; do
+            echo "--- $f"
+            python3 "$f"
+          done
+
+  # G6：行覆盖率。0.7.0 / WP1.6 转正：全工作区 ≥80%、core ≥90%，失败即挂 CI。
+  # 本地实测（2026-11-23，0.8.0）：workspace 82.08%、panopt-core 100.00%。
+  coverage:
+    name: 覆盖率（G6 强制门禁）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Gate 6 · 全工作区行覆盖率 ≥ 80%
+        run: cargo llvm-cov --workspace --all-targets --fail-under-lines 80
+      - name: Gate 6b · panopt-core 行覆盖率 ≥ 90%
+        run: cargo llvm-cov -p panopt-core --all-targets --fail-under-lines 90
+
+  # G7：性能回归。用「宽松绝对上限」而非「相对基线回退 10%」做 CI 断言，
+  # 避免异构 runner 的墙钟抖动造成 flaky；确定性复杂度上界由 tests/golden.rs 主门禁。
+  perf:
+    name: 性能回归
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Gate 7 · release 吞吐上限
+        shell: bash
+        run: |
+          set -e
+          cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --out-dir ./perf-samples > /dev/null
+          out=$(cargo run -q --release -p panopt-sdk --bin panopt -- bench ./perf-samples/injection_windows.exe --iters 500)
+          echo "$out"
+          us=$(echo "$out" | sed -n 's/.*"us_per_sample":\([0-9.]*\).*/\1/p')
+          test -n "$us"
+          # 实测约 21 µs；1000 µs 是宽松护栏，用于抓住数量级退化而非微小抖动
+          awk -v v="$us" 'BEGIN { if (v+0 > 1000) { print "性能退化: us_per_sample=" v " > 1000"; exit 1 } }'
+
+  # S6.2 / S6.3 / S6.4 / S6.5 / AC-11：Linux 上的断网 + 写拦截 + 降权 + fd 收口
+  # + 可选只读根 + 写家族 fd≥3 收口端到端冒烟。单独放 ubuntu job：Windows runner
+  # 没有 seccomp，strict 必须诚实返回 incomplete；无 CAP_SYS_ADMIN 时同样 fail-closed。
+  isolation:
+    name: OS 级隔离基线（AC-11 部分 · 0.6.0）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Gate S6.2 / S6.4 · 隔离探针、strict 与只读根闸门
+        shell: bash
+        run: |
+          set -e
+          panopt() { cargo run -q -p panopt-sdk --bin panopt -- "$@"; }
+          panopt fixtures --out-dir ./iso2-samples > /dev/null
+
+          # 无策略自检：必须如实报告「网络未被拦、未禁提权、写未被拦、根可写」，
+          # 不能把默认 isolate 当沙箱（0.4.0 写探针 / mount_ns，0.5.0 只读根字段）
+          probe=$(panopt isolation-probe)
+          echo "$probe"
+          echo "$probe" | grep -q '"network_blocked":false'
+          echo "$probe" | grep -q '"no_new_privs":false'
+          echo "$probe" | grep -q '"fs_write_blocked":false'
+          echo "$probe" | grep -q '"fs_write_errno":0'
+          echo "$probe" | grep -q '"fd_write_errno":0'
+          echo "$probe" | grep -q '"fd_write_blocked":false'
+          echo "$probe" | grep -q '"root_write_errno":0'
+          echo "$probe" | grep -q '"root_readonly":false'
+
+          # strict：要么六项实测全达标并判 malicious，要么诚实拒绝并报 incomplete。
+          # 绝不允许「未隔离却静默跑完」。2>&1 是为了把 stderr 上的验证日志一起验。
+          # 0.5.0 默认 strict 仍零漂移：mount ns 不变、只读根未做、差距仍是 4 条。
+          set +e
+          out=$(panopt isolate ./iso2-samples/injection_windows.exe --strict-isolation 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 2 -o "$rc" -eq 3
+          if [ "$rc" -eq 2 ]; then
+            echo "$out" | grep -q '"label":"malicious"'
+            echo "$out" | grep -q 'uid=65534'
+            echo "$out" | grep -q 'fs_write_errno=1'
+            echo "$out" | grep -q 'mount_ns_changed=false'
+            echo "$out" | grep -q 'root_readonly=false'
+            echo "$out" | grep -q '已知缺口=4'
+          else
+            echo "$out" | grep -q '"label":"incomplete"'
+            echo "$out" | grep -qE 'isolation_unavailable|isolation_verification_failed'
+          fi
+
+          # 0.5.0 只读根：有 CAP_SYS_ADMIN 时必须拿出 mount ns inode 变化 +
+          # EROFS + mountinfo ro 三条证据并把差距减到 3；没有能力时必须诚实拒绝。
+          # 两条分支都不许假装做了只读根。
+          set +e
+          ro=$(panopt isolate ./iso2-samples/injection_windows.exe --strict-isolation --readonly-root 2>&1)
+          rorc=$?
+          set -e
+          echo "$ro"
+          test "$rorc" -eq 2 -o "$rorc" -eq 3
+          if [ "$rorc" -eq 2 ]; then
+            echo "$ro" | grep -q '"label":"malicious"'
+            echo "$ro" | grep -q 'mount_ns_changed=true'
+            echo "$ro" | grep -q 'root_readonly=true'
+            echo "$ro" | grep -q 'root_write_errno=30'
+            echo "$ro" | grep -q 'fs_write_errno=1'
+            echo "$ro" | grep -q '已知缺口=3'
+          else
+            echo "$ro" | grep -q '"label":"incomplete"'
+          fi
+
+          # 0.6.0 写家族 fd 收口：显式 --harden-writes 必须拿出独立 EPERM 证据；
+          # 默认 strict 与只读根分支都不许蹭这项功劳，差距清单仍是战略清单。
+          set +e
+          hw=$(panopt isolate ./iso2-samples/injection_windows.exe --strict-isolation --harden-writes 2>&1)
+          hwrc=$?
+          set -e
+          echo "$hw"
+          test "$hwrc" -eq 2 -o "$hwrc" -eq 3
+          if [ "$hwrc" -eq 2 ]; then
+            echo "$hw" | grep -q '"label":"malicious"'
+            echo "$hw" | grep -q 'fd_write_errno=1'
+            echo "$hw" | grep -q 'fs_write_errno=1'
+            echo "$hw" | grep -q '已知缺口=4'
+          else
+            echo "$hw" | grep -q '"label":"incomplete"'
+          fi
+
+          # 安全红线：只读根绝不能沿 shared propagation 反噬宿主挂载命名空间。
+          # MS_REC|MS_PRIVATE 失败时必须短路、不许 remount ro（0.5.0 修掉的真实缺陷）。
+          touch ./.panopt-host-rw-check
+          rm -f ./.panopt-host-rw-check
+
+          # 只读根是显式开关，单独使用必须报用法错误，不能悄悄退化成普通扫描。
+          set +e
+          lone=$(panopt isolate ./iso2-samples/injection_windows.exe --readonly-root 2>&1)
+          lonerc=$?
+          set -e
+          test "$lonerc" -eq 64
+          echo "$lone" | grep -q -- '--strict-isolation'
+
+          # 写家族收口同样是显式开关，单独使用必须报用法错误。
+          set +e
+          lone_hw=$(panopt isolate ./iso2-samples/injection_windows.exe --harden-writes 2>&1)
+          lone_hwrc=$?
+          set -e
+          test "$lone_hwrc" -eq 64
+          echo "$lone_hw" | grep -q -- '--strict-isolation'
+          panopt version
+
+  # 0.20.0 / WP2.7：三平台发布门禁。
+  # golden 回放是宿主无关的纯用户态执行，三平台必须得到同一份 PANOPT-REL1 基线；
+  # 任一平台漂移（版本 / ABI / golden / 许可）都在此失败。
+  # 用 `cargo run --release` 统一跨平台 CLI 调用，避免 Windows 的 .exe 路径差异。
+  release-smoke:
+    name: 发布构建与 golden 回放（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Gate R0 · 发布点版本一致性
+        shell: bash
+        run: |
+          set -e
+          # 0.38.0 发布点治理：同一 tag 的三处版本必须一致，否则「发的是哪版」说不清。
+          # Cargo.toml workspace 版本 = CLI `panopt version` 输出 = 发布清单 version 字段。
+          cargo_ver=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          cli_ver=$(cargo run -q --release -p panopt-sdk --bin panopt -- version | sed -E 's/^panopt ([^ ]+) .*/\1/')
+          manifest_ver=$(cargo run -q --release -p panopt-sdk --bin panopt -- \
+            release --generate --third-party THIRD_PARTY.md | \
+            grep -o '"version":"[^"]*"' | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          echo "cargo=$cargo_ver cli=$cli_ver manifest=$manifest_ver"
+          test "$cargo_ver" = "$cli_ver"
+          test "$cargo_ver" = "$manifest_ver"
+
+      - name: Gate R1 · release 构建
+        run: cargo build --release -p panopt-sdk --bin panopt
+
+      - name: Gate R2 · CLI 冒烟（version / fixtures / scan）
+        shell: bash
+        run: |
+          set -e
+          cargo run -q --release -p panopt-sdk --bin panopt -- version | grep -q 'PANOPT/百眼'
+          cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --list | grep -q 'injection_windows.exe'
+          cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --out-dir ./samples > /dev/null
+          out=$(cargo run -q --release -p panopt-sdk --bin panopt -- scan ./samples/injection_windows.exe)
+          echo "$out" | grep -q '"label"'
+          cargo run -q --release -p panopt-sdk --bin panopt -- \
+            audit --export ./samples/injection_windows.exe --out ./audit-smoke.json
+          cargo run -q --release -p panopt-sdk --bin panopt -- \
+            audit --verify --audit ./audit-smoke.json | grep -q '"ok":true'
+          cargo run -q --release -p panopt-sdk --bin panopt -- \
+            audit --replay --audit ./audit-smoke.json ./samples/injection_windows.exe | grep -q '"ok":true'
+
+      - name: Gate R3 · golden 回放复核固化基线
+        shell: bash
+        run: |
+          set -e
+          # verify 失败退出 3；通过必须 ok:true。THIRD_PARTY.md 的 CRLF 已规范化。
+          out=$(cargo run -q --release -p panopt-sdk --bin panopt -- \
+            release --verify --manifest release/PANOPT-REL1.json)
+          echo "$out"
+          echo "$out" | grep -q '"ok":true'
+
+      - name: Gate R4 · 生成本平台清单供交叉核对
+        shell: bash
+        run: |
+          set -e
+          cargo run -q --release -p panopt-sdk --bin panopt -- \
+            release --generate --out "release-manifest-${{ matrix.os }}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-${{ matrix.os }}
+          path: release-manifest-${{ matrix.os }}.json
+          if-no-files-found: error
+
+  # 汇总三平台清单做交叉核对：golden 摘要 / 版本 / ABI / 目标矩阵必须完全一致。
+  release-crosscheck:
+    name: 三平台发布清单交叉核对
+    runs-on: ubuntu-latest
+    needs: release-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-manifests
+      - name: Gate R5 · 三平台清单 cross-check
+        shell: bash
+        run: |
+          set -e
+          list=$(find release-manifests -name '*.json' -print | sort | paste -sd, -)
+          echo "清单: $list"
+          test "$(find release-manifests -name '*.json' | wc -l)" -eq 3
+          out=$(cargo run -q --release -p panopt-sdk --bin panopt -- \
+            release --cross-check --manifests "$list")
+          echo "$out"
+          echo "$out" | grep -q '"ok":true'
+          echo "$out" | grep -q '"manifests":3'

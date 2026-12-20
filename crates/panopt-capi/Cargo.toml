@@ -1,0 +1,19 @@
+[package]
+name = "panopt-capi"
+description = "PANOPT C ABI 动态库门面（cdylib）；符号与 panopt_sdk::capi 契约一一对应"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "panopt_capi"
+# 只产出 cdylib，不产出 rlib：避免与 panopt-sdk 的 rlib 在同一 target 图里
+# 产生 cargo#6313 同名输出冲突（release + --all-targets 下会把依赖 crate
+# 链接成两份不同的实例，导致 "multiple versions of crate panopt_core"）。
+crate-type = ["cdylib"]
+
+[dependencies]
+panopt-sdk = { path = "../panopt-sdk" }
