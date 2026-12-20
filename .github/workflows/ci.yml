@@ -8,6 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Windows runner 的 Python 默认 cp1252；CI 里会读写含中文的 PFBT/JSON，统一 UTF-8。
+  PYTHONUTF8: "1"
 
 jobs:
   test:
