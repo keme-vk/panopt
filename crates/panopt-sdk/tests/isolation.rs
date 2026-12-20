@@ -369,8 +369,25 @@ fn network_only_policy_keeps_0_3_0_behaviour() {
     #[cfg(target_os = "linux")]
     {
         assert_eq!(s.fs_write_errno, 0, "老策略下 open(O_CREAT) 应成功：{s:?}");
-        assert_eq!(s.uid, 0, "老策略不该降权：{s:?}");
+        // CI runner 未必是 root：断言「没被降权」应为「仍等于父进程的 effective uid」，
+        // 而不是写死 0（GitHub ubuntu runner 以 uid 1001 运行，写死 0 会环境相关失败）。
+        assert_eq!(s.uid, current_uid(), "老策略不该降权：{s:?}");
     }
+}
+
+/// Linux 下读取当前进程的 effective uid（与探针的 `geteuid()` 对齐）。
+#[cfg(target_os = "linux")]
+fn current_uid() -> u32 {
+    let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status 可读");
+    let uid_line = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .expect("status 含 Uid 行");
+    uid_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .expect("effective uid 可解析")
 }
 
 /// 0.4.0 新增：只拦写的策略组合必须真的「只拦写」，socket 仍可创建。

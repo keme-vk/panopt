@@ -113,11 +113,11 @@ jobs:
           pip3 install -q unicorn
           cargo build -q -p panopt-sdk --bin panopt
           export PANOPT_BIN="$PWD/target/debug/panopt"
-          python3 differential/unicorn_bridge.py --out /tmp/unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out ./unicorn.pfbt
           # 0.28.0：先把干净轨迹另存，后面的十二条篡改断言各自从干净副本出发，
           # 避免后一条断言继承前一条的篡改而失去单独证明力。
-          cp /tmp/unicorn.pfbt /tmp/unicorn.pfbt.clean
-          clean=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt)
+          cp ./unicorn.pfbt ./unicorn.pfbt.clean
+          clean=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt)
           echo "$clean"
           echo "$clean" | grep -q '"cases":110'
           echo "$clean" | grep -q '"diffs":0,"equal":true,"reports":'
@@ -193,7 +193,7 @@ jobs:
           done
           # 严格档差异归档：全部 KnownNoise，needs_review=0，退出码 0。
           set +e
-          classified=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          classified=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           crc=$?
           set -e
           echo "$classified"
@@ -201,7 +201,7 @@ jobs:
           echo "$classified" | grep -q '"needs_review":0,"accepted":true,"cases":\['
           # 篡改 mov_add_halt 的 RIP，严格档归档必须出现 NeedsReview（退出码 1）。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt'
+          p = './unicorn.pfbt'
           s = open(p).read()
           i = s.index('CASE mov_add_halt')
           j = s.index('CASE flags_cmp_jz')
@@ -217,7 +217,7 @@ jobs:
           open(p, 'w').write(s[:i] + seg + s[j:])
           PY
           set +e
-          tampered=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           trc=$?
           set -e
           echo "$tampered"
@@ -227,7 +227,7 @@ jobs:
           # 必须出现 NeedsReview（accepted:false），证明新 case 真的进入比较链路。
           python3 - <<'PY'
           import re
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE bswap_rax')
           j = s.find('CASE ', i + 1)
@@ -239,10 +239,10 @@ jobs:
           new = re.sub(r'regs=([0-9a-f]{16})', lambda m: 'regs=' + ('0' if m.group(1)[0] != '0' else '1') + m.group(1)[1:], line, count=1)
           assert new != line, '未找到可篡改的 bswap_rax 结果寄存器'
           seg = seg[:pos] + new + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_bswap=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_bswap=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           brc=$?
           set -e
           echo "$tampered_bswap"
@@ -252,7 +252,7 @@ jobs:
           # RDX（regs= 第 3 个），严格档归档必须 NeedsReview（accepted:false），
           # 证明 OF 修复 case 真的进入比较链路。从干净副本出发，不继承前面的篡改。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE add_overflow_seto')
           j = s.find('CASE ', i + 1)
@@ -269,10 +269,10 @@ jobs:
           regs[2] = '0' * 16  # RDX 1 → 0
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_alu=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_alu=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           arc=$?
           set -e
           echo "$tampered_alu"
@@ -283,7 +283,7 @@ jobs:
           # 寄存器的 bit4），严格档归档必须 NeedsReview（accepted:false），
           # 证明 AF 物化 case 真的进入比较链路。从干净副本出发。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE af_carry_lahf')
           j = s.find('CASE ', i + 1)
@@ -302,10 +302,10 @@ jobs:
           regs[0] = f'{rax ^ (1 << 12):016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_lahf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_lahf=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           lrc=$?
           set -e
           echo "$tampered_lahf"
@@ -316,7 +316,7 @@ jobs:
           # 严格档归档必须 NeedsReview（accepted:false），证明 ENTER case 真的进入
           # 比较链路。从干净副本出发。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE enter_level0_frame')
           j = s.find('CASE ', i + 1)
@@ -335,10 +335,10 @@ jobs:
           regs[5] = f'{rbp ^ 0x8:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_enter=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_enter=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           erc=$?
           set -e
           echo "$tampered_enter"
@@ -349,7 +349,7 @@ jobs:
           # 严格档归档必须 NeedsReview（accepted:false），证明 SSE2 XMM 逐位比较
           # 真的进入门禁（不是只比 GPR）。从干净副本出发。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_paddd_lanes')
           j = s.find('CASE ', i + 1)
@@ -365,10 +365,10 @@ jobs:
           xmm[0] = ('0' if xmm[0][0] != '0' else '1') + xmm[0][1:]
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_sse=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_sse=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           src=$?
           set -e
           echo "$tampered_sse"
@@ -378,7 +378,7 @@ jobs:
           # 0.33.0：篡改 sse2_psubd_lanes 的 XMM0 lane1（32 位高 lane），
           # 证明新增减法 lane 也逐位进入严格档归档，而非只检查低 32 位。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_psubd_lanes')
           j = s.find('CASE ', i + 1)
@@ -396,10 +396,10 @@ jobs:
           xmm[0] = xmm[0][:16] + f'{lane1 ^ 0x1:08x}' + xmm[0][24:]
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_psubd=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_psubd=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           prc=$?
           set -e
           echo "$tampered_psubd"
@@ -409,7 +409,7 @@ jobs:
           # 0.34.0：篡改 sse2_qword_shifts 的 XMM0 lane1（64 位高 lane），
           # 证明新增 64 位移位结果也逐位进入严格档归档，而非只检查低 64 位。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_qword_shifts')
           j = s.find('CASE ', i + 1)
@@ -427,10 +427,10 @@ jobs:
           xmm[0] = f'{lane1 ^ 0x1:016x}' + xmm[0][16:]
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_qword=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_qword=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           qrc=$?
           set -e
           echo "$tampered_qword"
@@ -440,7 +440,7 @@ jobs:
           # 0.35.0：篡改 sse2_saturate_high_lanes 的高位 16 位 lane（lane6，
           # bit96..111），证明饱和运算高 lane 也逐位进入严格档归档。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_saturate_high_lanes')
           j = s.find('CASE ', i + 1)
@@ -457,10 +457,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 96):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_sat=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_sat=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           satrc=$?
           set -e
           echo "$tampered_sat"
@@ -470,7 +470,7 @@ jobs:
           # 0.36.0：篡改 sse2_mul_low_high 末态 XMM0 的高位 16 位 lane（lane6，
           # bit96），证明整数乘法高 lane 也逐位进入严格档归档，差异归档不是恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_mul_low_high')
           j = s.find('CASE ', i + 1)
@@ -486,10 +486,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 96):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_mul=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_mul=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           mulrc=$?
           set -e
           echo "$tampered_mul"
@@ -499,7 +499,7 @@ jobs:
           # 0.37.0：篡改 sse2_pack_wb 末态 XMM0 的高半（bit96，PACK 结果高半
           # 来自源 rm），证明窄化打包的高 64 位也逐位进入严格档归档，不是恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_pack_wb')
           j = s.find('CASE ', i + 1)
@@ -515,10 +515,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 96):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_pack=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_pack=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           packrc=$?
           set -e
           echo "$tampered_pack"
@@ -529,7 +529,7 @@ jobs:
           # 交错结果中来自源 rm 的字节），证明交错后的双源元素也逐位进入
           # 严格档归档，不是恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_punpck_high_bw_wd')
           j = s.find('CASE ', i + 1)
@@ -545,10 +545,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 8):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_punpck=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_punpck=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           punpckrc=$?
           set -e
           echo "$tampered_punpck"
@@ -559,7 +559,7 @@ jobs:
           # dword，来自源 rm 的 lane1），证明洗牌结果的高 lane 也逐位进入严格档
           # 归档，不是恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_pshufd')
           j = s.find('CASE ', i + 1)
@@ -575,10 +575,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 96):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_shuf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_shuf=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           shufrc=$?
           set -e
           echo "$tampered_shuf"
@@ -588,7 +588,7 @@ jobs:
           # 0.41.0：篡改 sse2_pshuflw 末态 XMM0 的 word2（bit32），证明 16 位
           # word lane 也逐位进入严格档归档。若实现按 dword 洗牌，本断言会恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_pshuflw')
           j = s.find('CASE ', i + 1)
@@ -604,10 +604,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 32):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_pshuflw=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_pshuflw=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           pshuflwrc=$?
           set -e
           echo "$tampered_pshuflw"
@@ -617,7 +617,7 @@ jobs:
           # 0.42.0：篡改 sse2_addsub_bytes 末态 XMM0 的 byte1（bit8），证明 8 位
           # lane 也逐位进入严格档归档。若实现按 16/32 位 lane，本断言会恒真。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_addsub_bytes')
           j = s.find('CASE ', i + 1)
@@ -633,10 +633,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 8):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_addsub=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_addsub=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           addsubrc=$?
           set -e
           echo "$tampered_addsub"
@@ -646,7 +646,7 @@ jobs:
           # 0.43.0：篡改 sse2_pmaddwd_psadbw 的 XMM0 lane1（bit64），
           # 证明 64 位归约 lane 也逐位进入严格档归档。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_pmaddwd_psadbw')
           j = s.find('CASE ', i + 1)
@@ -662,10 +662,10 @@ jobs:
           xmm[0] = f'{val ^ (1 << 64):032x}'
           newline = line[:xpos] + ','.join(xmm) + line[xend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_sad=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_sad=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           sadrc=$?
           set -e
           echo "$tampered_sad"
@@ -679,7 +679,7 @@ jobs:
           # 0.44.0：篡改 sse2_movmsk_pmovmskb 的 RAX（regs[0]）bit7 —— 首次
           # XMM→GPR 指令，结果落在 GPR 而非 XMM；证明严格档也逐位审计 GPR 写回。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse2_movmsk_pmovmskb')
           j = s.find('CASE ', i + 1)
@@ -695,10 +695,10 @@ jobs:
           regs[0] = f'{val ^ (1 << 7):016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_movmsk=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_movmsk=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           movmskrc=$?
           set -e
           echo "$tampered_movmsk"
@@ -712,7 +712,7 @@ jobs:
           # 0.48.0 第 18 条：篡改 sse_scalar_float_ss 的 RAX（addss 结果位）——
           # 证明标量浮点的 GPR 物化结果进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_scalar_float_ss')
           j = s.find('CASE ', i + 1)
@@ -728,10 +728,10 @@ jobs:
           regs[0] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_fp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_fp=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           fprc=$?
           set -e
           echo "$tampered_fp"
@@ -745,7 +745,7 @@ jobs:
           # 0.49.0 第 19 条：篡改 sse_packed_float_ps 的 RBX（addps lane3 结果位）——
           # 证明打包浮点的非低 lane 物化结果也进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_packed_float_ps')
           j = s.find('CASE ', i + 1)
@@ -761,10 +761,10 @@ jobs:
           regs[3] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_pf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_pf=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           pfrc=$?
           set -e
           echo "$tampered_pf"
@@ -778,7 +778,7 @@ jobs:
           # 0.50.0 第 20 条：篡改 sse_fp_logic_minmax 的 RBX（maxps lane0 结果 2.0f）——
           # 证明 MIN/MAX 的 GPR 物化结果进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_fp_logic_minmax')
           j = s.find('CASE ', i + 1)
@@ -794,10 +794,10 @@ jobs:
           regs[3] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_fp2=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_fp2=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           fp2rc=$?
           set -e
           echo "$tampered_fp2"
@@ -812,7 +812,7 @@ jobs:
           # 0.51.0 第 21 条：篡改 sse_cmp_imm_predicates 的 ECX（cmpltps lane0 = ffffffff）——
           # 证明 CMP 谓词结果的 GPR 物化位进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_cmp_imm_predicates')
           j = s.find('CASE ', i + 1)
@@ -828,10 +828,10 @@ jobs:
           regs[1] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_cmp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_cmp=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           cmprc=$?
           set -e
           echo "$tampered_cmp"
@@ -841,7 +841,7 @@ jobs:
           # 0.51.0 第 21 条（flags 侧）：篡改 sse_fp_compare_flags 的 RSI（UCOMI→SETcc 物化位），
           # 证明比较写 EFLAGS 的结果经 SETcc 进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_fp_compare_flags')
           j = s.find('CASE ', i + 1)
@@ -857,10 +857,10 @@ jobs:
           regs[6] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_cmpf=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_cmpf=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           cmpfr=$(echo "$tampered_cmpf" | grep -q '"case":"sse_fp_compare_flags"'; echo $?)
           set -e
           # flags 侧：accepted:false 且指认到 sse_fp_compare_flags（退出码命中）
@@ -874,7 +874,7 @@ jobs:
           # 0.52.0 第 22 条：篡改 sse_fp_cvt_ps_pd 的 EAX（cvtps2pd 低 lane 1.0d 低 32 位）——
           # 证明 CVT 结果物化位进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_fp_cvt_ps_pd')
           j = s.find('CASE ', i + 1)
@@ -890,10 +890,10 @@ jobs:
           regs[0] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_cvt=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_cvt=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           cvtrc=$?
           set -e
           echo "$tampered_cvt"
@@ -908,7 +908,7 @@ jobs:
           # 0.53.0 第 23 条：篡改 sse_cvt_gpr_ss 的 RAX（cvtss2si REX.W 2^32f → 0x100000000）——
           # 证明 GPR 目的标量转换结果进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_cvt_gpr_ss')
           j = s.find('CASE ', i + 1)
@@ -924,10 +924,10 @@ jobs:
           regs[0] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_cvtg=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_cvtg=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           cvtgrc=$?
           set -e
           echo "$tampered_cvtg"
@@ -942,7 +942,7 @@ jobs:
           # 0.54.0 第 24 条：篡改 sse_fp_movups_aps 的 RAX（MOVUPS 加载 A 的低 32 = 0x44332211）——
           # 证明 16 字节浮点加载结果进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_fp_movups_aps')
           j = s.find('CASE ', i + 1)
@@ -958,10 +958,10 @@ jobs:
           regs[0] = f'{val ^ 1:016x}'
           newline = line[:rpos] + ','.join(regs) + line[rend:]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_cvtm=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_cvtm=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           cvtmrc=$?
           set -e
           echo "$tampered_cvtm"
@@ -976,7 +976,7 @@ jobs:
           # 0.55.0 第 25 条：篡改 sse_fp_dup_unpck 末 STATE 中第一个 XMM 字段的 bit0——
           # 证明 DUP/UNPCK 的 128 位结果进入严格档逐位审计。
           python3 - <<'PY'
-          p = '/tmp/unicorn.pfbt.clean'
+          p = './unicorn.pfbt.clean'
           s = open(p).read()
           i = s.index('CASE sse_fp_dup_unpck')
           j = s.find('CASE ', i + 1)
@@ -991,10 +991,10 @@ jobs:
           xs[0] = f'{int(xs[0], 16) ^ 1:032x}'
           newline = line[:m.start(1)] + ','.join(xs) + line[m.end(1):]
           seg = seg[:pos] + newline + seg[eol:]
-          open('/tmp/unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
+          open('./unicorn.pfbt', 'w').write(s[:i] + seg if j == -1 else s[:i] + seg + s[j:])
           PY
           set +e
-          tampered_dupfp=$(./target/debug/panopt cpu-diff --foreign /tmp/unicorn.pfbt --classify)
+          tampered_dupfp=$(./target/debug/panopt cpu-diff --foreign ./unicorn.pfbt --classify)
           dupfprc=$?
           set -e
           echo "$tampered_dupfp"
@@ -1052,10 +1052,10 @@ jobs:
           cargo test -p panopt-cpu --lib replay:: -- --nocapture
           cargo test -p panopt-os --lib explicit_interpreted_backend_matches_default_path -- --nocapture
           cargo test -p panopt-sdk --bin panopt backend_verify_ -- --nocapture
-          ./target/debug/panopt cpu-diff --emit-foreign > /tmp/witness.pfbt
-          ./target/debug/panopt backend-verify --trace /tmp/witness.pfbt --case mov_add_halt
+          ./target/debug/panopt cpu-diff --emit-foreign > ./witness.pfbt
+          ./target/debug/panopt backend-verify --trace ./witness.pfbt --case mov_add_halt
           python3 - <<'PY'
-          p = '/tmp/witness.pfbt'
+          p = './witness.pfbt'
           s = open(p).read()
           i = s.index('CASE mov_add_halt')
           j = s.index('CASE flags_cmp_jz')
@@ -1068,7 +1068,7 @@ jobs:
           open(p, 'w').write(s[:i] + seg + s[j:])
           PY
           set +e
-          bad=$(./target/debug/panopt backend-verify --trace /tmp/witness.pfbt --case mov_add_halt)
+          bad=$(./target/debug/panopt backend-verify --trace ./witness.pfbt --case mov_add_halt)
           brc=$?
           set -e
           echo "$bad"
@@ -1087,25 +1087,25 @@ jobs:
           set -e
           rm -rf ./audit-samples
           ./target/debug/panopt fixtures --out-dir ./audit-samples > /dev/null
-          ./target/debug/panopt audit --export ./audit-samples/injection_windows.exe --out /tmp/audit-ci.json
-          grep -q '"schema":"PANOPT-AUDIT1"' /tmp/audit-ci.json
-          grep -q '"abi_version":"0x000100"' /tmp/audit-ci.json
-          ok=$(./target/debug/panopt audit --verify --audit /tmp/audit-ci.json)
+          ./target/debug/panopt audit --export ./audit-samples/injection_windows.exe --out ./audit-ci.json
+          grep -q '"schema":"PANOPT-AUDIT1"' ./audit-ci.json
+          grep -q '"abi_version":"0x000100"' ./audit-ci.json
+          ok=$(./target/debug/panopt audit --verify --audit ./audit-ci.json)
           echo "$ok" | grep -q '"ok":true'
-          replay=$(./target/debug/panopt audit --replay --audit /tmp/audit-ci.json ./audit-samples/injection_windows.exe)
+          replay=$(./target/debug/panopt audit --replay --audit ./audit-ci.json ./audit-samples/injection_windows.exe)
           echo "$replay" | grep -q '"ok":true'
           echo "$replay" | grep -q '"recorded_fingerprint":"0x'
           echo "$replay" | grep -q '"live_fingerprint":"0x'
           python3 - <<'PY'
-          p = '/tmp/audit-ci.json'
+          p = './audit-ci.json'
           s = open(p).read()
           old = '"api":"process_injection_chain"'
           new = '"api":"process_injection_chain_tampered"'
           assert old in s, '审计证据锚点缺失，门禁会恒真'
-          open('/tmp/audit-ci-tampered.json', 'w').write(s.replace(old, new, 1))
+          open('./audit-ci-tampered.json', 'w').write(s.replace(old, new, 1))
           PY
           set +e
-          bad=$(./target/debug/panopt audit --verify --audit /tmp/audit-ci-tampered.json)
+          bad=$(./target/debug/panopt audit --verify --audit ./audit-ci-tampered.json)
           brc=$?
           set -e
           echo "$bad"
@@ -1113,7 +1113,7 @@ jobs:
           echo "$bad" | grep -q '"ok":false'
           echo "$bad" | grep -q '摘要漂移'
           set +e
-          wrong=$(./target/debug/panopt audit --replay --audit /tmp/audit-ci.json ./audit-samples/clean_windows.exe)
+          wrong=$(./target/debug/panopt audit --replay --audit ./audit-ci.json ./audit-samples/clean_windows.exe)
           wrc=$?
           set -e
           echo "$wrong"
@@ -1262,8 +1262,8 @@ jobs:
           echo "$def" | grep -q '"stop_reason":"fast_path"'
           echo "$frc" | grep -q '"stop_reason":"halted"'
           # 环境欺骗披露必须出现在报告 JSON 里
-          cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3q/anti_analysis_windows.exe \
-            | grep -q '"spoofed_builtin_events":1'
+          aa=$(cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3q/anti_analysis_windows.exe || true)
+          echo "$aa" | grep -q '"spoofed_builtin_events":1'
 
       # Gate 3r：0.26.0 / WP3.5 入口点调用约定（参数语义 + 返回地址）。
       # 0.25.0 及之前 loader 只设 RIP/RSP 就开跑，三条后果：
@@ -1306,8 +1306,8 @@ jobs:
             linux_calling_convention_disclosure_did_not_alter_the_verdict
           # CLI：披露必须出现在报告 JSON 里
           cargo run -q -p panopt-sdk --bin panopt -- fixtures --out-dir /tmp/g3r
-          cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3r/injection_windows.exe \
-            | grep -q '返回地址哨兵'
+          inj=$(cargo run -q -p panopt-sdk --bin panopt -- scan /tmp/g3r/injection_windows.exe || true)
+          echo "$inj" | grep -q '返回地址哨兵'
 
       # Gate 3s：0.27.0 / WP3.7 x86 指令覆盖（20+ opcode + 未实现报表）。
       # 0.25.0 修 triage 绕过、0.26.0 修 ret 结尾，两者同源：合成语料只用了
@@ -1334,17 +1334,17 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          open('/tmp/deep.json', 'w').write('[' * 500 + ']' * 500)
+          open('./deep.json', 'w').write('[' * 500 + ']' * 500)
           PY
           set +e
-          out=$(cargo run -q -p panopt-sdk --bin panopt -- audit --verify --audit /tmp/deep.json 2>&1)
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- audit --verify --audit ./deep.json 2>&1)
           rc=$?
           set -e
           echo "$out"
           test "$rc" -eq 64
           echo "$out" | grep -q 'JSON 嵌套深度超过上限 64'
           set +e
-          out=$(cargo run -q -p panopt-sdk --bin panopt -- release --verify --manifest /tmp/deep.json --third-party THIRD_PARTY.md 2>&1)
+          out=$(cargo run -q -p panopt-sdk --bin panopt -- release --verify --manifest ./deep.json --third-party THIRD_PARTY.md 2>&1)
           rc=$?
           set -e
           echo "$out"
@@ -1691,8 +1691,13 @@ jobs:
           cargo run -q --release -p panopt-sdk --bin panopt -- version | grep -q 'PANOPT/百眼'
           cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --list | grep -q 'injection_windows.exe'
           cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --out-dir ./samples > /dev/null
+          set +e
           out=$(cargo run -q --release -p panopt-sdk --bin panopt -- scan ./samples/injection_windows.exe)
-          echo "$out" | grep -q '"label"'
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 2
+          echo "$out" | grep -q '"label":"malicious"'
           cargo run -q --release -p panopt-sdk --bin panopt -- \
             audit --export ./samples/injection_windows.exe --out ./audit-smoke.json
           cargo run -q --release -p panopt-sdk --bin panopt -- \
