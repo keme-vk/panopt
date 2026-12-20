@@ -1316,6 +1316,7 @@ jobs:
       # 解释器已实现的子集。真实函数尾声 leave;ret、内存搬运 rep movsb、
       # 条件物化 setcc/cmovcc 在 0.26.0 及之前全部 cpu_fault → incomplete。
       - name: Gate 3s · x86 指令覆盖与 REP 预算
+        shell: bash
         run: |
           cargo test -p panopt-cpu --test opcode_coverage
           # 报表反证：未实现 opcode 必须进报表，已实现的不许进
@@ -1426,6 +1427,7 @@ jobs:
       # Gate 9：确定性 fuzz（0.10.0 / H1-WP1.6）。多入口 × 多种子 0 panic，
       # 种子可复现。注意只在 debug 构建跑：release 的 panic=abort 下 catch_unwind 无效。
       - name: Gate 9 · 确定性 fuzz 0 panic
+        shell: bash
         run: |
           set -e
           cargo test --test fuzz -- --nocapture
@@ -1461,6 +1463,7 @@ jobs:
       - name: Gate S6.4 · 0.5.0 只读根（mount ns / EROFS 双证据 / 差距消减）
         run: cargo test --test isolation readonly_root -- --nocapture
       - name: Gate S6.5 · 0.6.0 写家族 fd 收口（控制流顺序 / EPERM 证据 / CLI 显式开关）
+        shell: bash
         run: |
           cargo test -p panopt-sdk --lib isolation::tests::bpf_tests -- --nocapture
           cargo test --test isolation harden -- --nocapture
@@ -1690,8 +1693,11 @@ jobs:
         shell: bash
         run: |
           set -e
-          cargo run -q --release -p panopt-sdk --bin panopt -- version | grep -q 'PANOPT/百眼'
-          cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --list | grep -q 'injection_windows.exe'
+          # 不直接把 panopt 输出接 grep -q：grep 提前退出会触发 Rust stdout EPIPE 崩溃（macOS 实测 134）。
+          ver=$(cargo run -q --release -p panopt-sdk --bin panopt -- version)
+          echo "$ver" | grep -q 'PANOPT/百眼'
+          fl=$(cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --list)
+          echo "$fl" | grep -q 'injection_windows.exe'
           cargo run -q --release -p panopt-sdk --bin panopt -- fixtures --out-dir ./samples > /dev/null
           set +e
           out=$(cargo run -q --release -p panopt-sdk --bin panopt -- scan ./samples/injection_windows.exe)
