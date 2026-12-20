@@ -593,8 +593,8 @@ mod tests {
             for r in t.records.iter_mut() {
                 r.after.flags |= 0x8000_0000;
                 r.after.rdtsc = 0x1234;
-                for i in 8..16 {
-                    r.after.regs[i] ^= 0xff;
+                for reg in r.after.regs.iter_mut().skip(8) {
+                    *reg ^= 0xff;
                 }
             }
         }

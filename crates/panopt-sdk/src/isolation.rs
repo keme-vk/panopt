@@ -848,8 +848,8 @@ fn fd_write_probe() -> i32 {
     if unsafe { sys::pipe(fds.as_mut_ptr()) } != 0 {
         return -1;
     }
-    const BYTE: [u8; 1] = [b'x'];
-    let rc = unsafe { sys::write(fds[1], BYTE.as_ptr(), 1) };
+    const BYTE: [u8; 1] = *b"x";
+    let rc = unsafe { sys::write(fds[1], BYTE.as_ptr().cast(), 1) };
     let err = if rc >= 0 {
         0
     } else {
@@ -872,7 +872,7 @@ fn fs_write_probe() -> i32 {
         sys::open(
             PATH.as_ptr() as *const i8,
             sys::O_CREAT | sys::O_WRONLY | sys::O_TRUNC,
-            0o600,
+            0o600u32,
         )
     };
     if fd >= 0 {
@@ -1139,7 +1139,7 @@ mod sys {
         pub fn unshare(flags: i32) -> i32;
         pub fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
         pub fn pipe(fds: *mut i32) -> i32;
-        pub fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        pub fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
         pub fn close(fd: i32) -> i32;
         pub fn geteuid() -> u32;
         pub fn getuid() -> u32;
@@ -1148,7 +1148,8 @@ mod sys {
         pub fn setgid(gid: u32) -> i32;
         // glibc 的 syscall 是 variadic；x86-64 上固定三参数调用与之 ABI 兼容。
         pub fn syscall(num: i64, a1: i64, a2: i64, a3: i64) -> i64;
-        pub fn open(path: *const i8, flags: i32, mode: u32) -> i32;
+        // 第三个参数按 glibc 原型是 variadic 的 mode_t。
+        pub fn open(path: *const i8, flags: i32, ...) -> i32;
         pub fn unlink(path: *const i8) -> i32;
         pub fn mount(
             source: *const i8,

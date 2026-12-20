@@ -457,8 +457,8 @@ mod tests {
             r.after.rdtsc = 0xdead;
             r.after.cpuid[0] = 0xbeef;
             r.after.flags |= 0x8000_0000;
-            for i in 8..16 {
-                r.after.regs[i] ^= 0xff;
+            for reg in r.after.regs.iter_mut().skip(8) {
+                *reg ^= 0xff;
             }
             for p in r.after.mem.pages.iter_mut() {
                 p.written = !p.written;
