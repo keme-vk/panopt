@@ -1,6 +1,6 @@
 # PANOPT · 验收 Checklist
 
-> 配套：[第五篇《长期工作计划与验收标准》](../../panopt-longterm-plan.html) §4（AC-01~AC-63）与 §3（M0–M4）。
+> 配套：[第五篇《长期工作计划与验收标准》](../../panopt-longterm-plan.html) §4（AC-01~AC-64）与 §3（M0–M4）。
 > 本文件是「阶段验收会 / 季度 M 级评审」逐条签字的载体。每条都有**可执行的判定**，
 > 不写「基本完成」「大致达标」这类无法签字的表述。
 
@@ -98,6 +98,7 @@ cargo run -q -p panopt-sdk --bin panopt -- isolate samples/injection_windows.exe
 | AC-61 | **SSE 标量↔GPR 整数转换（CVTSI2SS/SD、CVTTSS2SI/SD2SI、CVTSS2SI/SD2SI，含 REX.W 64 位）+ REG-014 修复 + FVECT2 扩展（0.53.0 / WP3.7 延续）** | `cargo test --workspace --all-targets`（**626** 条）+ `--test opcode_coverage`（153 条）+ `--test float_vectors_ext`（7 条）+ Gate 3h 第 23 条 + Gate 5e；`F3/F2 0F 2A`（CVTSI2SS/CVTSI2SD：GPR/mem 源 → XMM 低 32/64 写、高 96/64 保留）、`F3/F2 0F 2C`（CVTTSS2SI/CVTTSD2SI 截断向零）、`F3/F2 0F 2D`（CVTSS2SI/CVTSD2SI RNE 向偶）；REX.W 选 64 位源/目的、r32 目的高 32 清零；无 F3/F2 的 `0F 2A/2C/2D`（MMX CVTPI2PS/PD 等）显式 Fault；66 与 F3/F2 叠加被忽略、F2/F3 同现最后一个生效（真机探针 2026-12-20）；越界/NaN/±inf → `0x80000000` / `0x8000000000000000`；**修复并登记 REG-014**（0.52.0 的 `cvt_*_to_i32` 在 `abs(x) ∈ [0.5,1.0)` 错得 0，`0.625→0` 应为 1）；`PANOPT-FVECT2` 3341→**10315** 行（1024 min/max + 144 cmp + 9147 cvt，digest `0xe4e352533d0f6b7f`，TestFloat 3e 14 个文件并入 + 宿主机 SSE 探针 10315/10315）；差分 case 104→**106**（`sse_cvt_gpr_ss`、`sse_cvt_gpr_sd`）、严格档 **3550→3758** 处全 KnownNoise（+208）、d35 两条篡改断言（RAX/RCX）+ CI 第 23 条；12 条 golden 零漂移 | ✅（**WP3.7 整体未达成：x87 / 搬移·重复 / AVX / FMA 未做；M3 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；无 MXCSR 建模（固定 RNE）；MMX 不实现**） |
 | AC-62 | **SSE 浮点加载/存储（MOVUPS/UPD/APS/APD + MOVSS/MOVSD store）+ 前缀/宽度语义（0.54.0 / WP3.7 延续）** | `cargo test --workspace --all-targets`（**641** 条）+ `--test opcode_coverage`（**165** 条）+ Gate 3h 第 24 条；`0F 10/11` 四路（无前缀 MOVUPS、66 MOVUPD、F3 MOVSS、F2 MOVSD）、`0F 28/29` 两路（无前缀 MOVAPS、66 MOVAPD）；F2/F3 优先于 66（与顺序无关）、F2/F3 同现最后一个生效（真机探针 2026-12-20）；`0F 28/29` 带 F2/F3（含 66 叠加）→ #UD 显式 Fault；MOVSS/MOVSD mem load 高位清零、reg-reg 高 96/64 保留、store 只写 4/8 字节不越界、store reg-reg 只改低 32/64；MOVUPS/UPD/APS/APD 16 字节 load/store（不做对齐检查）；差分 case 106→**108**（`sse_fp_movups_aps`、`sse_fp_movss_store`）、严格档 3758→**3862** 全 KnownNoise（+104）、d36 两条篡改断言 + CI 第 24 条；12 条 golden 零漂移 | ✅（**WP3.7 整体未达成：x87 / 搬移·重复 / AVX / FMA 未做；M3 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；无 MXCSR 建模；对齐不检查**） |
 | AC-63 | **SSE 浮点搬移/解包/重复（0F 12/13/14/15/16/17）+ 前缀矩阵/单源/对齐（0.55.0 / WP3.7 延续）** | `cargo test --workspace --all-targets`（**658** 条）+ `--test opcode_coverage`（**179** 条）+ Gate 3h 第 25 条；`0F 12`（mem 无前缀/66 MOVLPS/MOVLPD、F2 MOVDDUP、F3 MOVSLDUP；reg 无前缀 MOVHLPS、F2 MOVDDUP、F3 MOVSLDUP、66+reg #UD）；`0F 16`（mem MOVHPS/MOVHPD、F3 MOVSHDUP；reg MOVLHPS、F3 MOVSHDUP、F2/66 #UD）；`0F 13/17` 仅 mem+无前缀/66 合法；`0F 14/15` UNPCKL/H PS（32 位 lane）/PD（66）；F2/F3 优先于 66、同现最后一个生效；DUP 家族单源（不读目的旧值）；半写保留；`F3 0F 12/16` mem 需 16 字节对齐（非对齐 → `Step::Fault` + `pending_exception=Some("#GP")`）；差分 case 108→**110**（`sse_fp_movlps_movhps`、`sse_fp_dup_unpck`）、严格档 3862→**3990** 全 KnownNoise（+128）、d37 两条篡改断言 + CI 第 25 条；12 条 golden 零漂移 | ✅（**WP3.7 整体未达成：x87 / AVX / FMA 未做；M3 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；无 MXCSR 建模；无异常向量建模**） |
+| AC-64 | **审计 + 阶段决策 + 覆盖率重跑（0.56.0 / 无新指令）** | `cargo test --workspace --all-targets`（**660** 条）+ `--test opcode_coverage`（**181** 条）+ ADR 0056；（a）确定性：0.50–0.55 无 `HashMap`/`HashSet` 迭代进输出，FVECT1 2016 / FVECT2 10315 摘要未变；（b）fail-closed：补 2 条锚点（`audit_sse_fp_shuffle_negative_branches_fail_closed`：6 个 opcode ModRM 截断 + 源/目未映射 + Fault 不得部分改写目的 XMM；`audit_sse_fp_shuffle_illegal_forms_do_not_pollute_unsupported_report`：10 种非法形式不进 `unsupported_opcodes`，`0xD4` 对照仍进）；（c）fuel：`run()` 每 step 扣 1 不变；（d）覆盖率重跑 **90.92% 区域 / 92.77% 函数 / 90.87% 行**、`panopt-core` 100%（G6 ✅ / G6b ✅），登记不清 `target/llvm-cov-target` 会得到假低值；（e）ADR 0056 对 x87/AVX/FMA 给出指令数 / 状态 / 差分可行性（Unicorn 2.1.4：x87 可执行但控制字 PC/RC 不生效；AVX/FMA 不支持）与建议顺序；不改任何行为、case 110 不变、golden 零漂移 | `cargo test --workspace --all-targets --release`（660）+ `cargo llvm-cov --workspace --all-targets --summary-only` + `docs/adr/0056-stage-decision-x87-avx-fma.md` | ✅ 0.56.0 |
 
 ## M2 门槛签字（0.2.0 已达成）
 
@@ -550,3 +551,8 @@ cargo run -q -p panopt-sdk --bin panopt -- isolate samples/injection_windows.exe
       DUP 家族单源（目的旧值哨兵）；`F3 0F 12/16` mem 需 16 字节对齐（`pending_exception`）；
       `opcode_coverage` 165→**179**；差分 108→**110**、严格档 3862→**3990** 全 KnownNoise、d37 两条 + CI 第 25 条；
       全量 641→**658**；golden 零漂移；发布点 0.55.0。
+
+- [x] 0.56.0：审计 + 阶段决策 + 覆盖率重跑（ADR 0056 / AC-64）——无新指令；确定性 / fail-closed / fuel 三项审计零缺陷，
+      补 2 条锚点断言（`opcode_coverage` 179→**181**，全量 658→**660**）；覆盖率重跑 90.92% 区域 / 92.77% 函数 /
+      90.87% 行（`panopt-core` 100%，G6 ✅ / G6b ✅）；ADR 0056 评估 x87 / AVX / FMA（Unicorn 2.1.4 实测：x87 可执行但
+      控制字不生效，AVX/FMA 不支持）并给出建议顺序（先 FMA3 → x87 四则子集 → AVX 最后）；case 110 不变；golden 零漂移；发布点 0.56.0。

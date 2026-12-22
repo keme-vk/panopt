@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.55.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.56.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -38,12 +38,46 @@
 > （case 77→81、严格档 2042 处全归档、12 条篡改断言）；0.39.0 补齐 SSE2 洗牌
 > `PSHUFD`/`SHUFPS`/`PSHUFB` 与 `PMULUDQ`（case 81→85、严格档 2234 处全归档、
 > 13 条篡改断言）；0.41.0 补齐 SSE2 16 位洗牌 `PSHUFLW`/`PSHUFHW`（`F2/F3 0F 70`，按前缀分派，
-> case 85→87、严格档差异全归档、14 条篡改断言；`0F 70` 无前缀是 MMX `PSHUFW`，显式 Fault 不静默当 PSHUFD；0.42.0 补齐 SSE2 字节/字 8 个 opcode（`PADDB`/`PSUBB`/`PCMPEQB/W`/`PCMPGTB/W/D`/`PMULHUW`，case 87→89、严格档 2426 处全归档、15 条篡改断言）；0.43.0 补齐 SSE2 跨 lane 归约 `PMADDWD`/`PSADBW` 与平均 `PAVGB`/`PAVGW`（新增 `exec_xmm_reduce_op` 骨架，case 89→91、严格档 2522 处全归档、16 条篡改断言，见 ADR 0042）；0.44.0 **SSE2 XMM↔GPR / 字节移位 / SHUFPD 整数表清表**（case 91→94、严格档 2646 处全归档、17 条篡改断言，见 ADR 0043）；0.45.0 **确定性 / fail-closed / fuel 审计**（三项零缺陷、补 2 条锚点断言，见 ADR 0044）；0.46.0 **常驻批级接口候选 ADR**（零代码改动、批级契约草案 + 六条准入门槛、不接入默认路径，见 ADR 0045）；0.47.0 **CLI 安全与质量收口**（修复 REG-012：`release`/`audit` 的 JSON 子集解析器递归无深度上限，深层 `[[[…]]]` 触发栈溢出 SIGABRT；两解析器加 `MAX_JSON_DEPTH=64`、超限 fail-closed 返回 Err；顺带修错误信息双前缀与 usage case 数，见 ADR 0046）。0.48.0 **SSE 标量浮点**（F3/F2 的 MOVSS/MOVSD + ADD/SUB/MUL/DIV/SQRT 共 12 opcode 形态；TestFloat 3e 权威期望值表 2016 条 `PANOPT-FVECT1`；case 94→96、严格档 2646→2802 全 KnownNoise，见 ADR 0047 / 0048）；0.49.0 **SSE 打包浮点 + REG-013 修复**（无前缀 PS / 66 前缀 PD 的 ADD/SUB/MUL/DIV/SQRT 共 10 opcode 形态，四路 mandatory-prefix 分派；2016 条期望值表逐条驱动标量与打包两端；修复并登记 REG-013：0.48.0 标量 SQRT 误用目的旧值、未按单源语义取源；显式 NaN 收口（源1优先/SNaN quiet/indefinite）；case 96→98、严格档 2802→2958 全 KnownNoise、d31 + CI 第 19 条，见 ADR 0049）；0.50.0 补齐 SSE 浮点位逻辑（`AND/ANDN/OR/XOR` PS/PD）与极值（`MIN/MAX` PS/PD/SS/SD）共 16 个 opcode 形态，新增 `PANOPT-FVECT2` 期望值表 1024 条（Python SDM 规则 + 真机 SSE 探针 1024/1024 交叉验证，FVECT1 不动），case 98→100、严格档 2958→3162 全 KnownNoise、d32 + CI 第 20 条（F2/F3 前缀 #UD 显式 Fault、NaN/±0 返回源2 原样不 quiet），见 ADR 0050。0.53.0 **SSE 标量↔GPR 整数转换 + REG-014 修复**（`F3/F2 0F 2A/2C/2D` 的 CVTSI2SS/SD、CVTTSS2SI/SD2SI、CVTSS2SI/SD2SI 共 6 个 opcode 形态，含 REX.W 64 位；无 F3/F2 为 MMX 形态显式 Fault；修复并登记 REG-014：0.52.0 的 `cvt_*_to_i32` 在 `abs(x) ∈ [0.5,1.0)` 误判为 0；FVECT2 3341→10315 行 digest `0xe4e352533d0f6b7f`；case 106、严格档 3758 全 KnownNoise、d35 两条 + CI 第 23 条，见 ADR 0053）。0.54.0 **SSE 浮点加载/存储**（`0F 10/11` 四路 MOVUPS/MOVUPD/MOVSS/MOVSD + `0F 28/29` MOVAPS/MOVAPD，F2/F3 优先于 66、F2/F3 同现最后一个生效，`0F 28/29` 带 F2/F3 → #UD 显式 Fault；MOVSS/MOVSD mem load 高位清零、reg-reg 高保留、store 只写 4/8 字节不越界；首版无前缀 0F 10 不再是 Fault；判别式 641 测试、case 108、严格档 3862 全 KnownNoise、d36 两条 + CI 第 24 条，见 ADR 0054）。0.55.0 **SSE 浮点搬移/解包/重复**（`0F 12/13/14/15/16/17`：MOVLPS/MOVLPD/MOVHLPS/MOVDDUP/MOVSLDUP、MOVHPS/MOVHPD/MOVLHPS/MOVSHDUP、0F 13/17 仅 mem 8 字节 store、UNPCKL/H PS/PD；前缀矩阵 F2/F3 优先于 66、66+reg 0F 12/16 → #UD、F2 0F 16 → #UD；DUP 家族单源；`F3 0F 12/16` mem 需 16 字节对齐（`pending_exception=#GP`）；658 测试、case 110、严格档 3990 全 KnownNoise、d37 两条 + CI 第 25 条，见 ADR 0055）。
+> case 85→87、严格档差异全归档、14 条篡改断言；`0F 70` 无前缀是 MMX `PSHUFW`，显式 Fault 不静默当 PSHUFD；0.42.0 补齐 SSE2 字节/字 8 个 opcode（`PADDB`/`PSUBB`/`PCMPEQB/W`/`PCMPGTB/W/D`/`PMULHUW`，case 87→89、严格档 2426 处全归档、15 条篡改断言）；0.43.0 补齐 SSE2 跨 lane 归约 `PMADDWD`/`PSADBW` 与平均 `PAVGB`/`PAVGW`（新增 `exec_xmm_reduce_op` 骨架，case 89→91、严格档 2522 处全归档、16 条篡改断言，见 ADR 0042）；0.44.0 **SSE2 XMM↔GPR / 字节移位 / SHUFPD 整数表清表**（case 91→94、严格档 2646 处全归档、17 条篡改断言，见 ADR 0043）；0.45.0 **确定性 / fail-closed / fuel 审计**（三项零缺陷、补 2 条锚点断言，见 ADR 0044）；0.46.0 **常驻批级接口候选 ADR**（零代码改动、批级契约草案 + 六条准入门槛、不接入默认路径，见 ADR 0045）；0.47.0 **CLI 安全与质量收口**（修复 REG-012：`release`/`audit` 的 JSON 子集解析器递归无深度上限，深层 `[[[…]]]` 触发栈溢出 SIGABRT；两解析器加 `MAX_JSON_DEPTH=64`、超限 fail-closed 返回 Err；顺带修错误信息双前缀与 usage case 数，见 ADR 0046）。0.48.0 **SSE 标量浮点**（F3/F2 的 MOVSS/MOVSD + ADD/SUB/MUL/DIV/SQRT 共 12 opcode 形态；TestFloat 3e 权威期望值表 2016 条 `PANOPT-FVECT1`；case 94→96、严格档 2646→2802 全 KnownNoise，见 ADR 0047 / 0048）；0.49.0 **SSE 打包浮点 + REG-013 修复**（无前缀 PS / 66 前缀 PD 的 ADD/SUB/MUL/DIV/SQRT 共 10 opcode 形态，四路 mandatory-prefix 分派；2016 条期望值表逐条驱动标量与打包两端；修复并登记 REG-013：0.48.0 标量 SQRT 误用目的旧值、未按单源语义取源；显式 NaN 收口（源1优先/SNaN quiet/indefinite）；case 96→98、严格档 2802→2958 全 KnownNoise、d31 + CI 第 19 条，见 ADR 0049）；0.50.0 补齐 SSE 浮点位逻辑（`AND/ANDN/OR/XOR` PS/PD）与极值（`MIN/MAX` PS/PD/SS/SD）共 16 个 opcode 形态，新增 `PANOPT-FVECT2` 期望值表 1024 条（Python SDM 规则 + 真机 SSE 探针 1024/1024 交叉验证，FVECT1 不动），case 98→100、严格档 2958→3162 全 KnownNoise、d32 + CI 第 20 条（F2/F3 前缀 #UD 显式 Fault、NaN/±0 返回源2 原样不 quiet），见 ADR 0050。0.53.0 **SSE 标量↔GPR 整数转换 + REG-014 修复**（`F3/F2 0F 2A/2C/2D` 的 CVTSI2SS/SD、CVTTSS2SI/SD2SI、CVTSS2SI/SD2SI 共 6 个 opcode 形态，含 REX.W 64 位；无 F3/F2 为 MMX 形态显式 Fault；修复并登记 REG-014：0.52.0 的 `cvt_*_to_i32` 在 `abs(x) ∈ [0.5,1.0)` 误判为 0；FVECT2 3341→10315 行 digest `0xe4e352533d0f6b7f`；case 106、严格档 3758 全 KnownNoise、d35 两条 + CI 第 23 条，见 ADR 0053）。0.54.0 **SSE 浮点加载/存储**（`0F 10/11` 四路 MOVUPS/MOVUPD/MOVSS/MOVSD + `0F 28/29` MOVAPS/MOVAPD，F2/F3 优先于 66、F2/F3 同现最后一个生效，`0F 28/29` 带 F2/F3 → #UD 显式 Fault；MOVSS/MOVSD mem load 高位清零、reg-reg 高保留、store 只写 4/8 字节不越界；首版无前缀 0F 10 不再是 Fault；判别式 641 测试、case 108、严格档 3862 全 KnownNoise、d36 两条 + CI 第 24 条，见 ADR 0054）。0.55.0 **SSE 浮点搬移/解包/重复**（`0F 12/13/14/15/16/17`：MOVLPS/MOVLPD/MOVHLPS/MOVDDUP/MOVSLDUP、MOVHPS/MOVHPD/MOVLHPS/MOVSHDUP、0F 13/17 仅 mem 8 字节 store、UNPCKL/H PS/PD；前缀矩阵 F2/F3 优先于 66、66+reg 0F 12/16 → #UD、F2 0F 16 → #UD；DUP 家族单源；`F3 0F 12/16` mem 需 16 字节对齐（`pending_exception=#GP`）；658 测试、case 110、严格档 3990 全 KnownNoise、d37 两条 + CI 第 25 条，见 ADR 0055）。**0.56.0 审计 + 阶段决策 + 覆盖率重跑**（无新指令；确定性/fail-closed/fuel 三项审计零缺陷，补 2 条锚点断言、全量 658→**660** 测试；覆盖率重跑 **90.92% 区域 / 92.77% 函数 / 90.87% 行**、`panopt-core` 100%；新增 ADR 0056 评估 x87/AVX/FMA 并给出建议顺序，不改行为、case 110 不变，见 ADR 0056）。
 
 > 真桩 46 / 35 不变。
 > C ABI / `PanoptResult` / 事件 schema 布局零变化，ABI 不跟随 crate 版本递增
 > （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055）。
 
+
+## [0.56.0] · 2026-12-22 · 审计 + 阶段决策 + 覆盖率重跑（无新指令）
+
+### 1. 审计（口径同 0.45.0 / ADR 0044）
+
+- **确定性**：0.50–0.55 新增路径未引入 `HashMap`/`HashSet` 迭代进输出；`panopt-cpu` 容器仍只有
+  `BTreeSet` 的 `unsupported_opcodes`；SSE 浮点全为位运算 + 默认 RNE，不读宿主浮点环境；
+  FVECT1 2016 条 / FVECT2 10315 条摘要未变 → **零缺陷**。
+- **fail-closed**：0.55.0 的非法前缀/寻址组合全部 `Exec::Fault` 且**不写 `unsupported_opcodes`**；
+  本版补 2 条锚点断言（`audit_sse_fp_shuffle_negative_branches_fail_closed`、
+  `audit_sse_fp_shuffle_illegal_forms_do_not_pollute_unsupported_report`）：覆盖 6 个 opcode 的
+  ModRM 截断、源/目未映射、Fault 时目的 XMM 不得被部分改写、10 种非法形式不污染未实现报表
+  （对照 `0xD4` 仍进报表）→ **零缺陷，补 2 锚点**。
+- **fuel**：`run()` 每 step `tick(1)` 单一路径未变，0.55.0 新路径同样 **1 fuel/步**、不因 128 位多扣，
+  fuel 耗尽仍 `Step::Fault("budget_exhausted")` → **零缺陷**。
+
+### 2. 覆盖率重跑（0.47.0 后首次）
+
+- `cargo llvm-cov --workspace --all-targets --summary-only`（**先 `rm -rf target/llvm-cov-target`**；
+  不清会复用旧二进制得到 59.85% 的假低值 —— 工具坑已登记在 ADR 0056）。
+- 结果：全工作区 **90.92% 区域 / 92.77% 函数 / 90.87% 行**（18692 行中 1710 未覆盖）；
+  `x86.rs` 行 90.06%；`panopt-core` 行 **100%**。G6（≥80%）✅、G6b（≥90%）✅。
+- 与 0.47.0（91.04% / 90.91% 行）相比，**行覆盖 −0.04 个百分点**：0.48–0.55 的 SSE 浮点实现
+  面积增大且错误分支只在少数负例驱动，如实登记，不粉饰成提升。
+
+### 3. 阶段决策 ADR（只评估不落地，ADR 0056）
+
+- 新增 `docs/adr/0056-stage-decision-x87-avx-fma.md`：对 **x87 / AVX / FMA** 给出指令数、
+  状态需求、差分可行性（Unicorn 2.1.4 实测：x87 可执行但**控制字 PC/RC 不生效**、AVX/FMA
+  **不支持** `UC_ERR_INSN_INVALID`）、工作量估算与建议顺序（先 FMA3 → 再 x87 四则子集 →
+  AVX 放最后），以及 WP3.7/M3 口径（x87/AVX 仍是 WP3.7 明文缺口；M3 ①–⑧ 与三者无关，仍 3/8）。
+- **不改任何行为、不动 golden/case 数**；下一版从哪起步由拍板。
+- 边界不变：WP3.7 整体未达成；M3 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；
+  无 MXCSR 建模；无异常向量建模。
 
 ## [0.55.0] · 2026-12-20 · SSE 浮点搬移 / 解包 / 重复（0F 12/13/14/15/16/17）
 

@@ -4327,3 +4327,89 @@ fn sse_mov12_mov16_prefix_priority_f2_f3_over_66() {
     let l3 = (XMM_B_16 >> 96) & 0xffff_ffff;
     assert_eq!(c.xmm[0], l1 | (l1 << 32) | (l3 << 64) | (l3 << 96));
 }
+
+// ---------------------------------------------------------------- 0.56.0 审计锚点：0.55 负例分支 + 未实现报表边界
+
+#[test]
+fn audit_sse_fp_shuffle_negative_branches_fail_closed() {
+    // 0.45.0 审计口径落到 0.55.0 新路径：
+    //   (1) ModRM 截断（0F 12/16/13/17/14/15 只有 opcode 没有 ModRM）；
+    //   (2) mem 源指向未映射地址 → Fault，不 panic、不改目的；
+    //   (3) 0F 13/17 store 目标未映射 → Fault；
+    //   (4) 非 16 倍数 RIP-relative 地址不得被当成对齐地址（0x9000+0x7000 仍对齐，
+    //       这里直接断言 seq[0x9001] 走 #GP 分支已被上方对齐测试覆盖）。
+    for op in [0x12u8, 0x16, 0x13, 0x17, 0x14, 0x15] {
+        let (c, _, s) = run(&[0x0f, op]);
+        assert!(
+            matches!(s, Step::Fault(_)),
+            "0F {op:02x} 缺 ModRM 必须 Fault: {s:?}"
+        );
+        assert_eq!(c.pending_exception, None, "截断不是对齐违例");
+    }
+    // 源未映射：MOVSLDUP/MOVSHDUP 读取未映射地址不得 panic，必须 Fault。
+    for op in [0x12u8, 0x16] {
+        // 编码 f3 0f <op> 1b = [rbx]，rbx 指向未映射地址 0xa000_0000。
+        let (_, _, s) = run_with(&[0xf3, 0x0f, op, 0x1b, 0xf4], |c, _| {
+            c.regs[RBX] = 0xa000_0000;
+        });
+        assert!(
+            matches!(s, Step::Fault(_)),
+            "F3 0F {op:02x} 未映射源必须 Fault"
+        );
+    }
+    // store 目未映射：0F 13 [rbx]，rbx 未映射。
+    let (_, _, s) = run_with(&[0x0f, 0x13, 0x1b, 0xf4], |c, _| {
+        c.regs[RBX] = 0xa000_0000;
+    });
+    assert!(matches!(s, Step::Fault(_)), "0F 13 未映射目标必须 Fault");
+    // UNPCK 源未映射：[rbx] 未映射。
+    for op in [0x14u8, 0x15] {
+        let (_, _, s) = run_with(&[0x0f, op, 0x1b, 0xf4], |c, _| {
+            c.regs[RBX] = 0xa000_0000;
+        });
+        assert!(
+            matches!(s, Step::Fault(_)),
+            "0F {op:02x} 未映射源必须 Fault"
+        );
+    }
+    // 未映射地址也不能留下 half-applied 写在目的寄存器（不能静默部分成功）。
+    let (c, _, s) = run_with(&[0xf3, 0x0f, 0x12, 0x1b, 0xf4], |c, _| {
+        c.xmm[0] = XMM_A_16;
+        c.regs[RBX] = 0xa000_0000;
+    });
+    assert!(matches!(s, Step::Fault(_)));
+    assert_eq!(c.xmm[0], XMM_A_16, "Fault 时目的 XMM 不得被改动");
+}
+
+#[test]
+fn audit_sse_fp_shuffle_illegal_forms_do_not_pollute_unsupported_report() {
+    // 0F 12/13/14/15/16/17 的非法组合（#UD）都是「显式 Fault」，不是「解释器未实现」：
+    // 绝不能写进 unsupported_opcodes 报表（否则未实现报表会被误读成缺指令）。
+    let forms: &[&[u8]] = &[
+        &[0x66, 0x0f, 0x12, 0xc1], // 66+reg → #UD
+        &[0x66, 0x0f, 0x16, 0xc1], // 66+reg → #UD
+        &[0xf2, 0x0f, 0x16, 0xc1], // MOVSHDUP 无 F2 形式 → #UD
+        &[0xf2, 0x0f, 0x16, 0x06], // 同上 mem
+        &[0xf2, 0x0f, 0x13, 0x06], // F2 0F 13 → #UD
+        &[0xf3, 0x0f, 0x17, 0x06], // F3 0F 17 → #UD
+        &[0x0f, 0x13, 0xc1],       // 0F 13 reg-reg → #UD
+        &[0x0f, 0x17, 0xc1],       // 0F 17 reg-reg → #UD
+        &[0xf2, 0x0f, 0x14, 0xc1], // F2 UNPCK → #UD
+        &[0xf3, 0x0f, 0x15, 0xc1], // F3 UNPCK → #UD
+    ];
+    for f in forms {
+        let (c, _, s) = run(f);
+        assert!(matches!(s, Step::Fault(_)), "非法形式必须 Fault: {f:02x?}");
+        assert!(
+            c.unsupported_opcodes.is_empty(),
+            "非法形式不得进未实现报表: {f:02x?} → {:?}",
+            c.unsupported_opcodes
+        );
+    }
+    // 对照：真正的未实现 opcode 仍会进报表（0xD4 AAM）。
+    let (c, _, _) = run(&[0xd4, 0x0a]);
+    assert!(
+        c.unsupported_opcodes.contains(&0xd4),
+        "未实现 opcode 仍须进报表"
+    );
+}
