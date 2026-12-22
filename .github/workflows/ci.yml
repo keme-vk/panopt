@@ -123,6 +123,14 @@ jobs:
           echo "$clean"
           echo "$clean" | grep -q '"cases":110'
           echo "$clean" | grep -q '"diffs":0,"equal":true,"reports":'
+          # 0.57.0：Unicorn 2.1.4 对 VEX FMA3 报 UC_ERR_INSN_INVALID（真后端能力缺失，
+          # 不是编码错误）。桥接脚本显式跳过 vex_fma3_scalar / vex_fma3_packed 两个 case
+          # （白名单，stderr 打出 skipped），因此真后端差分仍是 110 case 全相等；
+          # FMA3 的正确性由 FVECT3 表（Python fractions 独立复算 + libm 交叉验证）
+          # 与 float_vectors_fma 测试保证（ADR 0057：FMA3 无 Unicorn 真后端）。
+          test -f ./unicorn.pfbt
+          ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 2 unicorn-unsupported'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \

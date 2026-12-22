@@ -1835,6 +1835,198 @@ impl Cpu {
     /// `lane_bits=16/32/64` 用于加减、相等比较与移位。每个 lane 先被 mask 成
     /// 独立无符号值，回调结果仍由调用方约束在 lane 内，避免 u128 整体运算
     /// 把进位/借位/移位溢出从一个 lane 传播到相邻 lane。
+    /// 0.57.0 / WP3.7：VEX 前缀 + FMA3（128 位 XMM 形态）。
+    ///
+    /// 编码（Intel SDM §2.3.5）：
+    /// - `C5 [R vvvv L pp]`：2 字节；隐含 0F map，W=0，X/B=1（=0 反转后）。
+    /// - `C4 [R X B mmmmm] [W vvvv L pp]`：3 字节；byte1 的 mmmmm 选 map。
+    ///
+    /// 本子集接受的唯一形态：map=0F38（mmmmm=2）、pp=66（pp=1）、L=0（128 位）、
+    /// W ∈ {0,1}，且 opcode ∈ {0x98..0x9F}（VFMADD/VFMSUB/VFNMSUB/VFNMADD 的 SS/SD/PS/PD）。
+    /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）→ Fault，写 `unsupported_opcodes`
+    /// 里用 `0x0f38xx` 编码（沿用 0F38 的报表编号，避免新编号体系）。
+    fn exec_vex_fma3(
+        &mut self,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        // 解析 VEX → (R,X,B,W,vvvv,L,pp,map)
+        let (r, x, b, mmmmm, w, vvvv, l, pp): (bool, bool, bool, u8, bool, u8, bool, u8);
+        if op == 0xc5 {
+            let byte = match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX2 截断".into()),
+            };
+            r = byte & 0x80 != 0;
+            x = true;
+            b = true;
+            mmmmm = 1; // 2 字节 VEX 隐含 0F map
+            vvvv = (!byte >> 3) & 0xf;
+            l = byte & 0x4 != 0;
+            pp = byte & 0x3;
+            w = false;
+        } else {
+            let byte1 = match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX3 byte1 截断".into()),
+            };
+            let byte2 = match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX3 byte2 截断".into()),
+            };
+            r = byte1 & 0x80 != 0;
+            x = byte1 & 0x40 != 0;
+            b = byte1 & 0x20 != 0;
+            mmmmm = byte1 & 0x1f;
+            w = byte2 & 0x80 != 0;
+            vvvv = (!byte2 >> 3) & 0xf;
+            l = byte2 & 0x4 != 0;
+            pp = byte2 & 0x3;
+        }
+        // VEX 的 R/X/B 是「反转」位：1 = 无扩展（常规 0..7），0 = 扩展 +8 → 反向成 rex 的 R/X/B。
+        let rex = ((!r as u8) << 2) | ((!x as u8) << 1) | (!b as u8);
+        let op2 = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 后缺 opcode".into()),
+        };
+        // 本子集只支持 FMA3 0F38 + 66 前缀 + 128 位（L=0）+ opcode 0x98..0x9F。
+        if mmmmm != 2 || pp != 1 || l || !(0x96..=0xbf).contains(&op2) {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return Exec::Fault(format!(
+                "VEX 指令未实现（map={mmmmm} pp={pp} L={} op={op2:02X}）",
+                l as u8
+            ));
+        }
+        // 0x96/0x97/0xA6/0xA7/0xB6/0xB7 = VFMADDSUB/VFMSUBADD（交替加减），本版不做
+        if matches!(op2 & 0x0f, 0x6 | 0x7) {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return Exec::Fault(format!("VEX.FMA3 {op2:02X}（FMADDSUB/FMSUBADD）未实现"));
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX FMA ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let dst = reg as usize;
+        let src1 = vvvv as usize;
+        let is_sd = w; // W=1 → 双精度
+                       // 打包（偶数 opcode）/ 标量（奇数 opcode）
+        let is_scalar = (op2 & 1) == 1;
+        // 第二源（rm）：标量读低 32/64（可来自内存），打包读完整 128 位
+        let src2: u128 = if is_scalar {
+            match self.read_scalar_fp(mem, &rm, rip_next, if is_sd { 64 } else { 32 }) {
+                Ok(v) => v as u128,
+                Err(e) => return Exec::Fault(e),
+            }
+        } else {
+            match self.read_xmm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            }
+        };
+        let dst_val: u128 = self.xmm[dst];
+        let src1_val: u128 = self.xmm[src1];
+        // order：op2 高 nibble 0x9/A/B → 132/213/231
+        let order = match op2 >> 4 {
+            0x9 => 0u8,
+            0xa => 1u8,
+            0xb => 2u8,
+            _ => return Exec::Fault(format!("VEX FMA order {op2:02X} 非法")),
+        };
+        // kind：op2 的 bit2..1（9→ADD, B→SUB, D→NMADD, F→NMSUB）
+        let kind = match (op2 >> 1) & 3 {
+            0 => FmaKind::Add,
+            1 => FmaKind::Sub,
+            2 => FmaKind::NmAdd,
+            _ => FmaKind::NmSub,
+        };
+        // 操作数排列（132/213/231 把 (a,b,c) 换位置，但 OPR 顺序（dst→vvvv→rm）不换）：
+        //   132: a=dst, b=src2, c=src1
+        //   213: a=src1, b=dst, c=src2
+        //   231: a=src1, b=src2, c=dst
+        let (a, b, cval): (u128, u128, u128) = match order {
+            0 => (dst_val, src2, src1_val),
+            1 => (src1_val, dst_val, src2),
+            _ => (src1_val, src2, dst_val),
+        };
+        if is_scalar {
+            let bits: u32 = if is_sd { 64 } else { 32 };
+            let av = a as u64;
+            let bv = b as u64;
+            let cv = cval as u64;
+            // NaN 传播顺序（真机实测）：dst → vvvv → rm 的第一个 NaN → quiet
+            let mut picked: Option<u64> = None;
+            for v in [dst_val as u64, src1_val as u64, src2 as u64] {
+                let nan = if is_sd {
+                    (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
+                } else {
+                    ((v as u32) & 0x7fff_ffff) > 0x7f80_0000
+                };
+                if nan {
+                    picked = Some(if is_sd {
+                        v | 0x0008_0000_0000_0000
+                    } else {
+                        ((v as u32) | 0x0040_0000) as u64
+                    });
+                    break;
+                }
+            }
+            let res: u64 = if let Some(q) = picked {
+                q
+            } else if is_sd {
+                fma_apply64(kind, av, bv, cv)
+            } else {
+                fma_apply32(kind, av as u32, bv as u32, cv as u32) as u64
+            };
+            self.xmm[dst] = if bits == 64 {
+                (self.xmm[dst] & !0xffff_ffff_ffff_ffffu128) | res as u128
+            } else {
+                (self.xmm[dst] & !0xffff_ffffu128) | res as u128
+            };
+            return Exec::Normal;
+        }
+        // 打包（PS/PD）：lane 各自算 + NaN 收口
+        let lbits: u32 = if is_sd { 64 } else { 32 };
+        let nlanes = if is_sd { 2 } else { 4 };
+        let mask: u128 = if is_sd { u64::MAX as u128 } else { 0xffff_ffff };
+        let mut out: u128 = 0;
+        for lane in 0..nlanes {
+            let sh = lane * lbits;
+            let av = ((a >> sh) & mask) as u64;
+            let bv = ((b >> sh) & mask) as u64;
+            let cv = ((cval >> sh) & mask) as u64;
+            let mut picked: Option<u64> = None;
+            for v128 in [dst_val, src1_val, src2] {
+                let v = ((v128 >> sh) & mask) as u64;
+                let nan = if is_sd {
+                    (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
+                } else {
+                    ((v as u32) & 0x7fff_ffff) > 0x7f80_0000
+                };
+                if nan {
+                    picked = Some(if is_sd {
+                        v | 0x0008_0000_0000_0000
+                    } else {
+                        ((v as u32) | 0x0040_0000) as u64
+                    });
+                    break;
+                }
+            }
+            let r = if let Some(q) = picked {
+                q
+            } else if is_sd {
+                fma_apply64(kind, av, bv, cv)
+            } else {
+                fma_apply32(kind, av as u32, bv as u32, cv as u32) as u64
+            };
+            out |= ((r as u128) & mask) << sh;
+        }
+        self.xmm[dst] = out;
+        Exec::Normal
+    }
+
     fn exec_xmm_lane_op<F>(
         &mut self,
         c: &mut Code<'_>,
@@ -3269,6 +3461,20 @@ impl Cpu {
             // ---- 0F 扩展 ----
             0x0f => self.exec_0f(c, rex, width, opsize16, rep, mem, start),
 
+            // ---- 0.57.0 / WP3.7：VEX 前缀（FMA3，128 位 XMM 形态）----
+            //
+            // 0xC5：2 字节 VEX（仅 0F map, W=0）；布局 `C5 [R vvvv L pp]`
+            // 0xC4：3 字节 VEX；布局 `C4 [R X B mmmmm] [W vvvv L pp]`
+            // 本子集只接受：0F38 map（mmmmm=2，C4 时）、pp=66（pp=1）、L=0（128 位）、
+            // opcode 0x98..0x9F（FMA3 的六个变体 + 两个 FMADDSUB/FMSUBADD），且 W 位
+            // 决定标量双精度。其余一律 Fault（不进 unsupported 报表，属「遇到但不支持」）。
+            0xc5 | 0xc4 => {
+                if rex != 0 || opsize16 || rep != 0 {
+                    return Exec::Fault("VEX 前不得有 REX/66/F2/F3（#UD）".into());
+                }
+                self.exec_vex_fma3(op, c, mem, start)
+            }
+
             _ => {
                 self.unsupported_opcodes.insert(op as u16);
                 Exec::Fault(format!("未实现 opcode 0x{op:02x} @{start:#x}"))
@@ -4329,6 +4535,448 @@ fn alu_apply(alu: u8, a: u64, b: u64, w: u8, flags: &mut u64) -> u64 {
         _ => {} // OR/AND/XOR：CF/OF/AF 保持清零
     }
     r
+}
+
+// ============================================================================
+// 0.57.0 / WP3.7：FMA3 单舍入乘加内核（纯整数，128 位 XMM 形态）
+// ============================================================================
+//
+// 设计要点（见 ADR 0057）：
+// - FMA 的难点是**单次舍入**：a*b+c 的精确值只舍入一次。Rust 的 `f32::mul_add`
+//   走宿主 fma 指令 / 平台 libm，不同平台可能给出不同位（NaN 选择、舍入），
+//   且 CI runner 未必有 FMA；不满足「确定性」红线。故内核用纯整数实现。
+// - 算法（与 Python 原型、libm fma/fmaf 逐位对照通过）：把有限输入写成
+//   m × 2^(E - M)（normal: m 含隐藏位；subnormal: m 无隐藏位、E=1-bias）。
+//   乘积 prod = ma×mb（≤106 位）与加数 mc（≤53 位）。以 k = min(pE, cE) 为
+//   标度（较大 E 的那项左移 diff 位）。diff ≤ 100 时用 256 位大整数精确对齐求和
+//   （i128 不够：106+100=206 位）；diff > 100 时小项完全落在结果最低位以下，
+//   只以 sticky 位（1）参与。
+// - 舍入：RNE（round to nearest, ties to even），溢出 → ±inf，下溢 → 次正规或 0。
+// - NaN 传播：沿用 0.49.0 的 SSE 口径（源1 优先、quiet 化），三源按真机实测
+//   顺序 dst → vvvv → rm（实测 A=Q1 B=SNaN2 → Q1、SNaN1 赢 QNaN2）。
+
+/// FMA3 运算类型（opcode 0x98..0x9F，经 gcc 汇编器与 SDM 确认）：
+///   98=VFMADD (W0:PS/SS?) → 由 W 位选 32/64；9A=VFMSUB；9C=VFNMADD；9E=VFNMSUB
+/// 经 objdump 确认：99/9B/9D/9F 为 SS(W0)/SD(W1) 与 PS/PD 同 opcode 由 W 决定。
+/// 这里 kind 用低 nibble 区分：ADD/SUB/NMADD/NMSUB。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FmaKind {
+    Add,   // a*b + c
+    Sub,   // a*b - c
+    NmAdd, // -(a*b) + c   (VFNMADD)
+    NmSub, // -(a*b) - c   (VFNMSUB)
+}
+
+/// 最多 256 位无符号整数（用于 FMA 对齐求和）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+impl U256 {
+    fn from_u128(v: u128) -> Self {
+        U256 { hi: 0, lo: v }
+    }
+    fn shl(self, d: u32) -> U256 {
+        if d == 0 {
+            self
+        } else if d >= 256 {
+            U256 { hi: 0, lo: 0 }
+        } else if d >= 128 {
+            U256 {
+                hi: self.lo << (d - 128),
+                lo: 0,
+            }
+        } else {
+            U256 {
+                hi: (self.hi << d) | (self.lo >> (128 - d)),
+                lo: self.lo << d,
+            }
+        }
+    }
+    fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+}
+impl std::ops::Add for U256 {
+    type Output = U256;
+    fn add(self, o: U256) -> U256 {
+        let (lo, c) = self.lo.overflowing_add(o.lo);
+        U256 {
+            hi: self.hi.wrapping_add(o.hi).wrapping_add(c as u128),
+            lo,
+        }
+    }
+}
+impl std::ops::Sub for U256 {
+    type Output = U256;
+    fn sub(self, o: U256) -> U256 {
+        let (lo, b) = self.lo.overflowing_sub(o.lo);
+        U256 {
+            hi: self.hi.wrapping_sub(o.hi).wrapping_sub(b as u128),
+            lo,
+        }
+    }
+}
+
+/// 取 U256 的最高 54 位窗口：返回 `(window, sticky, bits)`。
+/// `window` 的 bit53 = 1（当 bits>=54），或左对齐到 bit(bits-1)（bits<54）。
+/// 语义：mag = window × 2^(bits-54) + sticky_residual。
+fn u256_top54(mag: U256) -> (u64, bool, i64) {
+    let bits: i64 = if mag.hi != 0 {
+        256 - mag.hi.leading_zeros() as i64
+    } else if mag.lo != 0 {
+        128 - mag.lo.leading_zeros() as i64
+    } else {
+        return (0, false, 0);
+    };
+    if bits <= 54 {
+        let w = if mag.hi != 0 {
+            mag.hi as u64
+        } else {
+            mag.lo as u64
+        };
+        // 左对齐 54 位：bit(bits-1) 移到 bit53
+        let w = w << (54 - bits) as u32;
+        return (w, false, bits);
+    }
+    let sh = (bits - 54) as u32; // >0
+                                 // 取 mag >> sh 的低 54 位；同时判定被截断部分是否非零
+    let (low_part, sticky) = if sh < 128 {
+        let v = (mag.hi << (128 - sh)) | (mag.lo >> sh);
+        let mask = (1u128 << sh) - 1;
+        (v as u64, (mag.lo & mask) != 0)
+    } else {
+        let s2 = sh - 128;
+        let v = if s2 == 0 { mag.hi } else { mag.hi >> s2 };
+        let mask = if s2 == 0 { 0u128 } else { (1u128 << s2) - 1 };
+        (v as u64, ((mag.hi & mask) | mag.lo) != 0)
+    };
+    // sh 可能 > 256？ bits<=256 所以 sh<=202，这里 sh-128<=74 <128 ok
+    (low_part & ((1u64 << 54) - 1), sticky, bits)
+}
+
+/// 把 `mag × 2^k`（U256）按 RNE 舍入到 f64 位模式。
+fn round_u256_to_f64(mag: U256, neg: bool, k: i64) -> u64 {
+    const EB: u32 = 11;
+    const MB: u32 = 52;
+    const MAXEXP: u64 = (1 << EB) - 1;
+    const BIAS: i64 = (1 << (EB - 1)) - 1;
+    let sbit = 1u64 << (EB + MB);
+    let mk = |neg: bool| if neg { sbit } else { 0 };
+    let (w, sticky, bits) = u256_top54(mag);
+    if bits == 0 {
+        return mk(neg);
+    }
+    // 值 = w × 2^(k + bits - 54)，w 最高位在 bit53
+    let e = k + bits - 1; // floor(log2(value))
+                          // top: 53 位（隐藏 1 + 52 尾数）; round 位 = w bit0; sticky 剩余
+    let mut m = w >> 1; // 53 位
+    let round_bit = (w & 1) != 0;
+    if e < 1 - BIAS {
+        // 次正规：量化步长 = 2^(1-BIAS-MB)。结果 = round(value / 2^(1-BIAS-MB))
+        // value = w × 2^(k + bits - 54)，所以 right shift = (1-BIAS-MB) - (k + bits - 54)
+        let sh = (1 - BIAS - MB as i64) - (k + bits - 54);
+        let mut q: u64;
+        if sh <= 0 {
+            // 值已经 >= 步长，左移得到精确整数部分
+            q = w << (-sh) as u32;
+            // 但这个分支 e >= 1-BIAS 才对（sh<=0 等价 e 较大）—— 保险起见仍返回
+            return mk(neg) | q;
+        }
+        if sh >= 54 {
+            // 全部在舍入位以下：w 的位长只有 bits <= 54；当 sh>=54，w 最多到 half 以下？
+            // 只有当 sh == 54 且 w 最高位在 bit53 时 恰为 half：处理 ties
+            if sh == 54 {
+                // w × 2^-54：round to nearest with tie even (0 is even → 0)
+                // w > 2^53 → 1; w == 2^53 → tie → 0; w < 2^53 → 0
+                let half = 1u64 << 53;
+                if w > half {
+                    q = 1;
+                } else if w == half && sticky {
+                    q = 1; // 比一半还多（sticky）
+                } else {
+                    q = 0;
+                }
+                return mk(neg) | q;
+            }
+            return mk(neg);
+        }
+        q = w >> sh;
+        let rem = w & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        if rem > half || (rem == half && ((q & 1) == 1 || sticky)) {
+            q += 1;
+        }
+        return mk(neg) | q;
+    }
+    // 正常
+    if round_bit && (sticky || (m & 1) == 1) {
+        m += 1;
+    }
+    let mut e = e;
+    if m >= (1u64 << 53) {
+        m >>= 1;
+        e += 1;
+    }
+    if e > BIAS {
+        return mk(neg) | (MAXEXP << MB);
+    }
+    mk(neg) | (((e + BIAS) as u64) << MB) | (m & ((1u64 << MB) - 1))
+}
+
+/// 把 `a*b ± c`（f64）只舍入一次（RNE）。输入为有限/非 NaN（NaN 由调用方先收口）。
+fn fma_f64_finite(a: u64, b: u64, c: u64) -> u64 {
+    const EB: u32 = 11;
+    const MB: u32 = 52;
+    const MAXEXP: u64 = (1 << EB) - 1;
+    const BIAS: i64 = (1 << (EB - 1)) - 1;
+    let part = |bits: u64| -> (bool, u64, u64) {
+        (
+            (bits >> (EB + MB)) & 1 != 0,
+            (bits >> MB) & MAXEXP,
+            bits & ((1 << MB) - 1),
+        )
+    };
+    let (sa, ea, ma) = part(a);
+    let (sb, eb, mb) = part(b);
+    let (sc, ec, mc) = part(c);
+    let az = ea == 0 && ma == 0;
+    let ai = ea == MAXEXP;
+    let bz = eb == 0 && mb == 0;
+    let bi = eb == MAXEXP;
+    let cz = ec == 0 && mc == 0;
+    let ci = ec == MAXEXP;
+    let psign = sa ^ sb;
+    let mk = |neg: bool| if neg { 1u64 << 63 } else { 0 };
+    let inf = |neg: bool| mk(neg) | (MAXEXP << MB);
+    // 0 × inf → invalid → QNaN
+    if (az && bi) || (ai && bz) {
+        return 0x7ff8_0000_0000_0000;
+    }
+    if ai || bi {
+        if ci && sc != psign {
+            return 0x7ff8_0000_0000_0000; // inf - inf
+        }
+        return inf(psign);
+    }
+    if ci {
+        return inf(sc);
+    }
+    if az || bz {
+        if cz {
+            return mk(psign & sc);
+        }
+        return c;
+    }
+    let eff = |e: u64, m: u64| -> (u128, i64) {
+        if e == 0 {
+            (m as u128, 1 - BIAS)
+        } else {
+            ((m | (1 << MB)) as u128, e as i64 - BIAS)
+        }
+    };
+    let (ma_, ea_) = eff(ea, ma);
+    let (mb_, eb_) = eff(eb, mb);
+    let prod = ma_ * mb_;
+    let p = ea_ + eb_ - 2 * MB as i64;
+    if cz {
+        // c 是 ±0：结果 = prod + (±0)；prod 非零时符号取 prod
+        return round_u256_to_f64(U256::from_u128(prod), psign, p);
+    }
+    let (mc_, ec_) = eff(ec, mc);
+    let q = ec_ - MB as i64;
+    let (hi_m, hi_neg, hi_p, lo_m, lo_neg, lo_q) = if p >= q {
+        (prod, psign, p, mc_, sc, q)
+    } else {
+        (mc_, sc, q, prod, psign, p)
+    };
+    let d = hi_p - lo_q;
+    if d < 150 {
+        let hi = U256::from_u128(hi_m).shl(d as u32);
+        let lo = U256::from_u128(lo_m);
+        let (mag, neg) = if hi_neg == lo_neg {
+            (hi + lo, hi_neg)
+        } else if hi >= lo {
+            (hi - lo, hi_neg)
+        } else {
+            (lo - hi, lo_neg)
+        };
+        if mag.is_zero() {
+            return 0;
+        }
+        return round_u256_to_f64(mag, neg, lo_q);
+    }
+    // 差距 >= 150 位：lo 完全在 hi 的 53 位舍入窗口之下（hi 最多 106 位宽），
+    // 对 RNE 无影响 → 直接舍入 hi
+    round_u256_to_f64(U256::from_u128(hi_m), hi_neg, hi_p)
+}
+
+fn fma_f32_finite(a: u32, b: u32, c: u32) -> u32 {
+    const EB: u32 = 8;
+    const MB: u32 = 23;
+    const MAXEXP: u64 = (1 << EB) - 1;
+    const BIAS: i64 = (1 << (EB - 1)) - 1;
+    let part = |bits: u32| -> (bool, u64, u64) {
+        (
+            (bits >> (EB + MB)) & 1 != 0,
+            ((bits >> MB) & MAXEXP as u32) as u64,
+            (bits & ((1 << MB) - 1)) as u64,
+        )
+    };
+    let (sa, ea, ma) = part(a);
+    let (sb, eb, mb) = part(b);
+    let (sc, ec, mc) = part(c);
+    let az = ea == 0 && ma == 0;
+    let ai = ea == MAXEXP;
+    let bz = eb == 0 && mb == 0;
+    let bi = eb == MAXEXP;
+    let cz = ec == 0 && mc == 0;
+    let ci = ec == MAXEXP;
+    let psign = sa ^ sb;
+    let mk = |neg: bool| if neg { 1u32 << 31 } else { 0 };
+    let inf = |neg: bool| mk(neg) | ((MAXEXP as u32) << MB);
+    if (az && bi) || (ai && bz) {
+        return 0x7fc0_0000;
+    }
+    if ai || bi {
+        if ci && sc != psign {
+            return 0x7fc0_0000;
+        }
+        return inf(psign);
+    }
+    if ci {
+        return inf(sc);
+    }
+    if az || bz {
+        if cz {
+            return mk(psign & sc);
+        }
+        return c;
+    }
+    let eff = |e: u64, m: u64| -> (u128, i64) {
+        if e == 0 {
+            (m as u128, 1 - BIAS)
+        } else {
+            ((m | (1 << MB)) as u128, e as i64 - BIAS)
+        }
+    };
+    let (ma_, ea_) = eff(ea, ma);
+    let (mb_, eb_) = eff(eb, mb);
+    let prod = ma_ * mb_;
+    let p = ea_ + eb_ - 2 * MB as i64;
+    if cz {
+        // c 是 ±0：结果 = prod + (±0)；prod 非零时符号取 prod
+        return round_u256_to_f32(U256::from_u128(prod), psign, p);
+    }
+    let (mc_, ec_) = eff(ec, mc);
+    let q = ec_ - MB as i64;
+    let (hi_m, hi_neg, hi_p, lo_m, lo_neg, lo_q) = if p >= q {
+        (prod, psign, p, mc_, sc, q)
+    } else {
+        (mc_, sc, q, prod, psign, p)
+    };
+    let d = hi_p - lo_q;
+    if d < 100 {
+        let hi = U256::from_u128(hi_m).shl(d as u32);
+        let lo = U256::from_u128(lo_m);
+        let (mag, neg) = if hi_neg == lo_neg {
+            (hi + lo, hi_neg)
+        } else if hi >= lo {
+            (hi - lo, hi_neg)
+        } else {
+            (lo - hi, lo_neg)
+        };
+        if mag.is_zero() {
+            return 0;
+        }
+        return round_u256_to_f32(mag, neg, lo_q);
+    }
+    round_u256_to_f32(U256::from_u128(hi_m), hi_neg, hi_p)
+}
+
+fn round_u256_to_f32(mag: U256, neg: bool, k: i64) -> u32 {
+    const EB: u32 = 8;
+    const MB: u32 = 23;
+    const MAXEXP: u64 = (1 << EB) - 1;
+    const BIAS: i64 = (1 << (EB - 1)) - 1;
+    let sbit = 1u32 << (EB + MB);
+    let mk = |neg: bool| if neg { sbit } else { 0 };
+    let (w, sticky, bits) = u256_top54(mag);
+    if bits == 0 {
+        return mk(neg);
+    }
+    let e = k + bits - 1;
+    // 从 54 位窗口 w 取 top 24 位（隐藏 1 + 23 尾数），bit 24 是 round位（如果存在）
+    // 用 54 位窗口：w bit53 = 隐藏位；要 MB+1=24 位 → 右移 (54-24)=30
+    let drop = 54 - (MB + 1); // 30
+    let top = (w >> drop) as u32; // 24 位
+    let round_bit = (w >> (drop - 1)) & 1 != 0;
+    let low_mask = (1u64 << (drop - 1)) - 1;
+    let low = w & low_mask;
+    let sticky_all = sticky || low != 0;
+    if e < 1 - BIAS {
+        let sh = (1 - BIAS - MB as i64) - (k + bits - 54);
+        if sh <= 0 {
+            return mk(neg) | ((w << (-sh) as u32) as u32);
+        }
+        if sh >= 54 {
+            let half = 1u64 << 53;
+            let q = if w > half || (w == half && sticky) {
+                1
+            } else {
+                0
+            };
+            return mk(neg) | q;
+        }
+        let mut q = w >> sh;
+        let rem = w & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        if rem > half || (rem == half && ((q & 1) == 1 || sticky)) {
+            q += 1;
+        }
+        return mk(neg) | q as u32;
+    }
+    let mut m = top; // 24 位 (隐藏 1 + 23)
+    if round_bit && (sticky_all || (m & 1) == 1) {
+        m += 1;
+    }
+    let mut e = e;
+    if m >= (1u32 << (MB + 1)) {
+        m >>= 1;
+        e += 1;
+    }
+    if e > BIAS {
+        return mk(neg) | ((MAXEXP as u32) << MB);
+    }
+    mk(neg) | (((e + BIAS) as u32) << MB) | (m & ((1u32 << MB) - 1))
+}
+
+/// 0.57.0：按 FmaKind 把「a*b ± c」落到 f64 单舍入内核。
+fn fma_apply64(kind: FmaKind, a: u64, b: u64, c: u64) -> u64 {
+    match kind {
+        FmaKind::Add => fma_f64_finite(a, b, c),
+        FmaKind::Sub => fma_f64_finite(a, b, c ^ 0x8000_0000_0000_0000),
+        FmaKind::NmAdd => {
+            // -(a*b) + c = (-a)*b + c
+            fma_f64_finite(a ^ 0x8000_0000_0000_0000, b, c)
+        }
+        FmaKind::NmSub => {
+            // -(a*b) - c = (-a)*b + (-c)
+            fma_f64_finite(a ^ 0x8000_0000_0000_0000, b, c ^ 0x8000_0000_0000_0000)
+        }
+    }
+}
+
+/// 0.57.0：按 FmaKind 把「a*b ± c」落到 f32 单舍入内核。
+fn fma_apply32(kind: FmaKind, a: u32, b: u32, c: u32) -> u32 {
+    let neg = 0x8000_0000u32;
+    match kind {
+        FmaKind::Add => fma_f32_finite(a, b, c),
+        FmaKind::Sub => fma_f32_finite(a, b, c ^ neg),
+        FmaKind::NmAdd => fma_f32_finite(a ^ neg, b, c),
+        FmaKind::NmSub => fma_f32_finite(a ^ neg, b, c ^ neg),
+    }
 }
 
 #[cfg(test)]

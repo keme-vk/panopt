@@ -4413,3 +4413,288 @@ fn audit_sse_fp_shuffle_illegal_forms_do_not_pollute_unsupported_report() {
         "未实现 opcode 仍须进报表"
     );
 }
+
+// ---------------------------------------------------------------- 0.57.0 FMA3（VEX）
+//
+// 编码（gcc 汇编器逐条确认，见 ADR 0057）：
+//   C4 E2 69 99 C1 = vfmadd132ss xmm0, xmm2(vvvv), xmm1(rm)  → xmm0 = xmm0*xmm1 + xmm2
+//   byte2 = W vvvv L pp：W=1 → 双精度（E9），pp=01 → 66，L=0 → 128 位。
+//   132：dst ← dst×rm + vvvv；213：vvvv×dst + rm；231：vvvv×rm + dst。
+
+fn fma_code(op: u8, w: bool, vvvv: u8) -> [u8; 6] {
+    // 3 字节 VEX：C4 E2(W=0)| + byte2
+    let byte2 = ((w as u8) << 7) | (((!vvvv) & 0xf) << 3) | 0b001; // L=0, pp=01(66)
+    [0xC4, 0xE2, byte2, op, 0xC1, 0xF4] // ModRM C1：reg=0(dst xmm0), rm=1(rm xmm1)
+}
+
+fn f32s(v: f32) -> u128 {
+    v.to_bits() as u128
+}
+
+#[test]
+fn vex_fma3_vfmadd132ss_single_rounding_and_high_preserved() {
+    // 2.0 * 3.0 + 5.0 = 11.0（132：dst*rm + vvvv）
+    let code = fma_code(0x99, false, 2); // vvvv=2 → xmm2
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0) | (0xdead_beefu128 << 64);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfmadd132ss");
+    assert_eq!(c.xmm[0] as u32, 11.0f32.to_bits(), "2*3+5=11");
+    assert_eq!(
+        c.xmm[0] >> 32,
+        (0xdead_beefu128 << 64) >> 32,
+        "标量 SS 高 96 保留"
+    );
+}
+
+#[test]
+fn vex_fma3_orders_213_231() {
+    // 213: dst = vvvv × dst + rm → 5*2+3 = 13
+    let code = fma_code(0xA9, false, 2);
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfmadd213ss");
+    assert_eq!(c.xmm[0] as u32, 13.0f32.to_bits());
+    // 231: dst = vvvv × rm + dst → 5*3+2 = 17
+    let code = fma_code(0xB9, false, 2);
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfmadd231ss");
+    assert_eq!(c.xmm[0] as u32, 17.0f32.to_bits());
+}
+
+#[test]
+fn vex_fma3_sub_nmadd_nmsub_semantics() {
+    // $vfmsub132ss(2,3,5) = 2*3-5 = 1 → op 0x9B
+    let code = fma_code(0x9B, false, 2);
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfmsub132ss");
+    assert_eq!(c.xmm[0] as u32, 1.0f32.to_bits());
+    // $vfnmadd132ss(2,3,5) = -(2*3)+5 = -1 → 0x9D
+    let code = fma_code(0x9D, false, 2);
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfnmadd132ss");
+    assert_eq!(c.xmm[0] as u32, (-1.0f32).to_bits());
+    // $vfnmsub132ss(2,3,5) = -(2*3)-5 = -11 → 0x9F
+    let code = fma_code(0x9F, false, 2);
+    let (c, _, s) = run_with(&code, |c, _| {
+        c.xmm[0] = f32s(2.0);
+        c.xmm[1] = f32s(3.0);
+        c.xmm[2] = f32s(5.0);
+    });
+    halted(&s, "vfnmsub132ss");
+    assert_eq!(c.xmm[0] as u32, (-11.0f32).to_bits());
+}
+
+#[test]
+fn vex_fma3_single_rounding_differs_from_mul_then_add() {
+    // 关键：FMA 只做一次舍入，而 FMA 与非 FMA 的差别只有在“乘积本身必须舍入”时才显现。
+    // 取 f32 尾数最低位：a = b = 1 + 2^-23，c = -(1 + 2^-22)（全部精确可表示）
+    //   精确 a*b = 1 + 2^-22 + 2^-46，加 c 后精确值 = 2^-46，单舍入 → 2^-46 (0x28800000)
+    //   非 FMA：先 fl32(a*b) = 1 + 2^-22（RNE 舍掉 2^-46），再 +c → 0（0）
+    // 只有真正单舍入得 2^-46，两步舍入得 0 —— 二者在此可区分。
+    let a = f32::from_bits(0x3f80_0001); // 1 + 2^-23
+    let c = f32::from_bits(0xbf80_0002); // -(1 + 2^-22)
+    let (acc, _, s1) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = f32s(a);
+        c_.xmm[1] = f32s(a);
+        c_.xmm[2] = f32s(c);
+    });
+    halted(&s1, "fma 132");
+    let expect = f32::from_bits(0x2880_0000); // 2^-46
+    assert_eq!(
+        expect.to_bits(),
+        (2.0f32).powi(-46).to_bits(),
+        "常量核对：2^-46"
+    );
+    assert_eq!(
+        acc.xmm[0] as u32,
+        expect.to_bits(),
+        "a=b=(1+2^-23) c=-(1+2^-22)：FMA 单舍入得 2^-46"
+    );
+    // 对照：先 MULSS 再 ADDSS（两步舍入）→ 0
+    let (non, _, s2) = run_with(
+        &[0xf3, 0x0f, 0x59, 0xc1, 0xf3, 0x0f, 0x58, 0xc2, 0xf4],
+        |c_, _| {
+            c_.xmm[0] = f32s(a);
+            c_.xmm[1] = f32s(a);
+            c_.xmm[2] = f32s(c);
+        },
+    );
+    halted(&s2, "mulss+addss");
+    assert_ne!(non.xmm[0] as u32, expect.to_bits());
+    assert_eq!(
+        non.xmm[0] as u32, 0,
+        "非 FMA 两步舍入为 0（c 完全抵消了被舍入的乘积）"
+    );
+}
+
+#[test]
+fn vex_fma3_packed_ps_pd_lanes() {
+    // 打包 PS：c4 e2 69 98 c1（132）→ 4 lane 各自 dst*rm + vvvv
+    let mk4 = |v: [f32; 4]| -> u128 {
+        v.iter()
+            .enumerate()
+            .fold(0u128, |a, (i, x)| a | (x.to_bits() as u128) << (i * 32))
+    };
+    let (c, _, s) = run_with(&fma_code(0x98, false, 2), |c_, _| {
+        c_.xmm[0] = mk4([2.0, 3.0, 4.0, 5.0]);
+        c_.xmm[1] = mk4([1.0, 2.0, 3.0, 4.0]);
+        c_.xmm[2] = mk4([0.5, 0.5, 0.5, 0.5]);
+    });
+    halted(&s, "vfmadd132ps");
+    assert_eq!(c.xmm[0], mk4([2.5, 6.5, 12.5, 20.5]));
+    // 打包 PD（W=1）：2 lane
+    let mk2 = |v: [f64; 2]| -> u128 { (v[0].to_bits() as u128) | ((v[1].to_bits() as u128) << 64) };
+    let (c, _, s) = run_with(&fma_code(0x98, true, 2), |c_, _| {
+        c_.xmm[0] = mk2([2.0, 3.0]);
+        c_.xmm[1] = mk2([1.0, 2.0]);
+        c_.xmm[2] = mk2([0.5, 0.5]);
+    });
+    halted(&s, "vfmadd132pd");
+    assert_eq!(c.xmm[0], mk2([2.5, 6.5]));
+}
+
+#[test]
+fn vex_fma3_sd_scalar_high64_preserved() {
+    // vfmadd132sd W=1：2.0*3.0+5.0 = 11.0；高 64 保留
+    let (c, _, s) = run_with(&fma_code(0x99, true, 2), |c_, _| {
+        c_.xmm[0] = 2.0f64.to_bits() as u128 | (0xdead_beef_dead_beefu128 << 64);
+        c_.xmm[1] = 3.0f64.to_bits() as u128;
+        c_.xmm[2] = 5.0f64.to_bits() as u128;
+    });
+    halted(&s, "vfmadd132sd");
+    assert_eq!(c.xmm[0] as u64, 11.0f64.to_bits());
+    assert_eq!(c.xmm[0] >> 64, 0xdead_beef_dead_beefu128, "SD 高 64 保留");
+}
+
+#[test]
+fn vex_fma3_nan_quiet_propagation_order() {
+    // 真机实测（0.57.0）：NaN 传播按 dst → vvvv → rm 的第一个 NaN 并 quiet 化
+    // 1) dst QNaN（payload 1）→ 返回 quiet(dst)
+    let q1 = 0x7fc0_0001u32;
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = q1 as u128;
+        c_.xmm[1] = f32s(1.0);
+        c_.xmm[2] = f32s(2.0);
+    });
+    halted(&s, "nan dst");
+    assert_eq!(c.xmm[0] as u32, q1, "dst QNaN → 原样");
+    // 2) dst 正常，vvvv 是 SNaN（payload 3）→ quiet(vvvv)
+    let s3 = 0x7f80_0003u32;
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = f32s(1.0);
+        c_.xmm[1] = f32s(2.0);
+        c_.xmm[2] = s3 as u128;
+    });
+    halted(&s, "nan vvvv");
+    assert_eq!(c.xmm[0] as u32, s3 | 0x0040_0000, "SNaN vvvv → quiet");
+    // 3) dst/vvvv 正常，rm 是 QNaN（payload 2）→ quiet(rm)
+    let q2 = 0x7fc0_0002u32;
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = f32s(1.0);
+        c_.xmm[1] = q2 as u128;
+        c_.xmm[2] = f32s(2.0);
+    });
+    halted(&s, "nan rm");
+    assert_eq!(c.xmm[0] as u32, q2, "rm QNaN → 原样");
+}
+
+#[test]
+fn vex_fma3_invalid_zero_times_inf_gives_qnan() {
+    // 0 × inf → invalid → QNaN（0xFFC00000 按 SSE 的 indefinite 位模式；本实现由内核
+    // 给出 0x7FC00000? 以实际为准 —— 驱动断言按实现固定下来）
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = f32s(0.0);
+        c_.xmm[1] = f32s(f32::INFINITY);
+        c_.xmm[2] = f32s(1.0);
+    });
+    halted(&s, "0*inf");
+    let v = c.xmm[0] as u32;
+    assert!(
+        (v & 0x7fff_ffff) > 0x7f80_0000,
+        "0×inf 必须得到 NaN，实际 {v:08x}"
+    );
+}
+
+#[test]
+fn vex_fma3_rejects_unsupported_vex_forms() {
+    // L=1（256 位）→ Fault，且进 unsupported 报表
+    let code = [0xC4, 0xE2, 0x6D, 0x98, 0xC1, 0xF4]; // L=1 byte2=0x6D
+    let (c, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "L=1 必须 Fault");
+    assert!(c.unsupported_opcodes.contains(&0x0f98), "未实现 VEX 进报表");
+    // 非 FMA 的 0F38 opcode（如 0x00=PSHUFB 的 VEX 形态）→ Fault
+    let code = [0xC4, 0xE2, 0x69, 0x00, 0xC1, 0xF4];
+    let (_, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "VEX 0F38 0x00 未实现");
+    // 非 0F38 map（如 0F map 的 VEX）→ Fault
+    let code = [0xC4, 0xE1, 0x69, 0x98, 0xC1, 0xF4]; // mmmmm=1 (0F)
+    let (_, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "非 FMA map 必须 Fault");
+    // VEX 前有 66/F3 前缀 → Fault（#UD）
+    let code = [0x66, 0xC4, 0xE2, 0x69, 0x98, 0xC1, 0xF4];
+    let (_, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "VEX 前 66 前缀必须 Fault");
+    // 0x96/0x97（FMADDSUB/FMSUBADD）→ Fault（本版不做）
+    let code = [0xC4, 0xE2, 0x69, 0x96, 0xC1, 0xF4];
+    let (_, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "VFMADDSUB 未实现");
+}
+
+#[test]
+fn vex_fma3_2byte_vex_c5_not_accepted_for_fma3_map() {
+    // 2 字节 VEX（C5）隐含 0F map（mmmmm=1），不是 0F38 → FMA3 不会以 2 字节形式出现；
+    // 强行用 C5 编码应 Fault（未实现），不能误当 FMA 执行。
+    let code = [0xC5, 0xE9, 0x99, 0xC1, 0xF4];
+    let (c, _, s) = run_with(&code, |c_, _| {
+        c_.xmm[0] = f32s(2.0);
+        c_.xmm[1] = f32s(3.0);
+        c_.xmm[2] = f32s(5.0);
+    });
+    assert!(matches!(s, Step::Fault(_)), "C5 形式的 FMA 不存在");
+    assert_eq!(c.xmm[0] as u32, 2.0f32.to_bits(), "Fault 时不得改写目的");
+}
+
+#[test]
+fn vex_fma3_memory_operand_rm() {
+    // vfmadd132ss xmm0, xmm2(vvvv), [rdx]（rm=mem）：C4 E2 69 99 02
+    // 2.0 * mem + 5.0 = 11.0
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x69, 0x99, 0x02, 0xF4], |c_, m| {
+        c_.xmm[0] = f32s(2.0);
+        c_.xmm[2] = f32s(5.0);
+        m.write(0x9100, &3.0f32.to_le_bytes()).unwrap();
+        c_.regs[RDX] = 0x9100;
+    });
+    halted(&s, "fma mem");
+    assert_eq!(c.xmm[0] as u32, 11.0f32.to_bits());
+}
+
+#[test]
+fn vex_fma3_unmapped_memory_operand_faults_without_partial_write() {
+    // rm 内存未映射 → Fault，目的 XMM 不得被改动
+    let orig = f32s(2.0);
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x69, 0x99, 0x02, 0xF4], |c_, _| {
+        c_.xmm[0] = orig;
+        c_.xmm[2] = f32s(5.0);
+        c_.regs[RDX] = 0xa000_0000;
+    });
+    assert!(matches!(s, Step::Fault(_)));
+    assert_eq!(c.xmm[0], orig, "Fault 时目的 XMM 不得部分写入");
+}
