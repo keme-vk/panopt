@@ -5041,3 +5041,364 @@ fn reg_016_fma3_invalid_operations_yield_x86_indefinite() {
         "打包 lane 独立 indefinite / 正常值"
     );
 }
+
+// ---- 0.59.0 / WP3.7：x87（D8..DF）最小子集 ----
+//
+// 数值正确性由 FVECT5（differential/float_vectors_x87.json）与真机探针逐行锚定；
+// 这里钉死指令编码、栈行为、控制字/状态字语义、未实现形态的登记约定，
+// 防止后续改动破坏已落地的子集语义。
+
+/// 80 位扩展浮点常量：sign=bit79，exp=bits78..64（偏置 16383），mant=bits63..0（bit63 为显式 j）。
+fn x87_val(exp: u16, mant: u64) -> u128 {
+    ((exp as u128) << 64) | mant as u128
+}
+
+/// 取 x87 栈顶 ST(0)。
+fn x87_top(c: &Cpu) -> u128 {
+    c.x87_st[(c.x87_top & 7) as usize]
+}
+
+/// 执行 FINIT; FLD m80 [rdi](=a); FLD m80 [rsi](=b); <op>; HLT，返回 CPU 与停机结果。
+fn run_x87_pair(op: &[u8], a: u128, b: u128) -> (Cpu, Step) {
+    let mut code = vec![0xdb, 0xe3]; // FINIT
+    code.extend_from_slice(&[0xdb, 0x2f]); // FLD m80 [rdi] → ST(1)
+    code.extend_from_slice(&[0xdb, 0x2e]); // FLD m80 [rsi] → ST(0)
+    code.extend_from_slice(op);
+    code.push(0xf4);
+    let (c, _, s) = run_with(&code, |c_, m_| {
+        c_.regs[RDI] = 0x9100;
+        c_.regs[RSI] = 0x9000;
+        m_.write(0x9100, &a.to_le_bytes()[..10]).unwrap();
+        m_.write(0x9000, &b.to_le_bytes()[..10]).unwrap();
+    });
+    (c, s)
+}
+
+/// 执行 FINIT; FLD m80 [rsi](=a); <op>; HLT（内存操作数在 [rdi]），返回 CPU 与停机结果。
+fn run_x87_mem_arith(op: &[u8], a: u128, mem: &[u8]) -> (Cpu, Step) {
+    let mut code = vec![0xdb, 0xe3, 0xdb, 0x2e]; // FINIT; FLD m80 [rsi]
+    code.extend_from_slice(op);
+    code.push(0xf4);
+    let (c, _, s) = run_with(&code, |c_, m_| {
+        c_.regs[RDI] = 0x9100;
+        c_.regs[RSI] = 0x9000;
+        m_.write(0x9100, mem).unwrap();
+        m_.write(0x9000, &a.to_le_bytes()[..10]).unwrap();
+    });
+    (c, s)
+}
+
+#[test]
+fn x87_finit_fldcw_fnstcw_control_word_mask() {
+    let (c, m, s) = run_with(
+        &[
+            0xdb, 0xe3, // FINIT
+            0xd9, 0x2f, // FLDCW [rdi] = 0xFFFF
+            0xd9, 0x7f, 0x02, // FNSTCW [rdi+2]
+            0xdd, 0x7f, 0x04, // FNSTSW [rdi+4]
+            0xdf, 0xe0, // FNSTSW AX
+            0xf4,
+        ],
+        |c_, m_| {
+            c_.regs[RDI] = 0x9100;
+            m_.write(0x9100, &[0xff, 0xff]).unwrap();
+        },
+    );
+    halted(&s, "x87 cw 掩码");
+    assert_eq!(
+        c.x87_cw, 0x1f7f,
+        "真机实测：FLDCW 掩码 (v & 0x1F7F) | 0x0040"
+    );
+    let mut b = [0u8; 2];
+    m.read(0x9102, &mut b).unwrap();
+    assert_eq!(u16::from_le_bytes(b), 0x1f7f, "FNSTCW 写回掩码后的控制字");
+    m.read(0x9104, &mut b).unwrap();
+    assert_eq!(u16::from_le_bytes(b), 0, "FNSTCW/FSTP 皆不动状态字");
+    assert_eq!(c.regs[RAX] & 0xffff, 0, "FNSTSW AX 写低 16 位");
+    assert_eq!(c.regs[RAX] >> 16, 0, "FNSTSW AX 保留高 48 位（初值 0）");
+    assert_eq!(c.x87_tag, 0xffff, "FINIT 后 8 槽全空");
+    assert_eq!(c.x87_top, 0);
+}
+
+#[test]
+fn x87_finit_resets_control_word_status_word_stack_and_tags() {
+    let setup_code: [u8; 12] = [
+        0xd9, 0x6f, 0x00, // FLDCW [rdi] = 0x077F
+        0xd9, 0x47, 0x08, // FLD m32 [rdi+8]
+        0xdd, 0x47, 0x10, // FLD m64 [rdi+16]
+        0xdb, 0x6f, 0x20, // FLD m80 [rdi+32]
+    ];
+    let init = |c_: &mut Cpu, m_: &mut GuestMemory| {
+        c_.regs[RDI] = 0x9100;
+        m_.write(0x9100, &0x077fu16.to_le_bytes()).unwrap();
+        m_.write(0x9108, &1.5f32.to_le_bytes()).unwrap();
+        m_.write(0x9110, &2.5f64.to_le_bytes()).unwrap();
+        let m80 = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x00, 0x40]; // 3.5
+        m_.write(0x9120, &m80).unwrap();
+    };
+    let mut code = setup_code.to_vec();
+    code.push(0xf4);
+    let (c, _, s) = run_with(&code, init);
+    halted(&s, "x87 三次 FLD");
+    assert_eq!(c.x87_top, 5, "TOP: 0 → 7 → 6 → 5");
+    assert_eq!(c.x87_sw, 0x2800, "状态字只含 TOP（5<<11）");
+    assert_eq!(
+        c.x87_tag, 0x03ff,
+        "槽 5..7 为 normal（tag 0），槽 0..4 空（tag 3）"
+    );
+
+    let mut code = setup_code.to_vec();
+    code.extend_from_slice(&[0xdb, 0xe3, 0xf4]); // FINIT; HLT
+    let (c, _, s) = run_with(&code, init);
+    halted(&s, "FINIT 复位");
+    assert_eq!(c.x87_cw, 0x037f, "FINIT 控制字回到 0x037F");
+    assert_eq!(c.x87_sw, 0, "状态字清 0");
+    assert_eq!(c.x87_top, 0);
+    assert_eq!(c.x87_tag, 0xffff, "8 个数据槽全部标记为空");
+    assert_eq!(c.x87_st, [0u128; 8], "数据槽清空");
+}
+
+#[test]
+fn x87_fld_fstp_m32_m64_m80_roundtrip_and_stack_order() {
+    let (c, m, s) = run_with(
+        &[
+            0xdb, 0xe3, // FINIT
+            0xd9, 0x47, 0x00, // FLD m32 [rdi] = 1.5
+            0xdd, 0x47, 0x08, // FLD m64 [rdi+8] = 2.5
+            0xdb, 0x6f, 0x10, // FLD m80 [rdi+16] = 3.5
+            0xd9, 0x5f, 0x20, // FSTP m32 [rdi+0x20]
+            0xdd, 0x5f, 0x30, // FSTP m64 [rdi+0x30]
+            0xdb, 0x7f, 0x40, // FSTP m80 [rdi+0x40]
+            0xdf, 0xe0, // FNSTSW AX
+            0xf4,
+        ],
+        |c_, m_| {
+            c_.regs[RDI] = 0x9100;
+            m_.write(0x9100, &1.5f32.to_le_bytes()).unwrap();
+            m_.write(0x9108, &2.5f64.to_le_bytes()).unwrap();
+            let m80 = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x00, 0x40];
+            m_.write(0x9110, &m80).unwrap();
+        },
+    );
+    halted(&s, "x87 m32/m64/m80 往返");
+    let mut b4 = [0u8; 4];
+    m.read(0x9120, &mut b4).unwrap();
+    assert_eq!(u32::from_le_bytes(b4), 3.5f32.to_bits(), "栈顶 3.5 落 m32");
+    let mut b8 = [0u8; 8];
+    m.read(0x9130, &mut b8).unwrap();
+    assert_eq!(u64::from_le_bytes(b8), 2.5f64.to_bits(), "次栈 2.5 落 m64");
+    let mut b10 = [0u8; 10];
+    m.read(0x9140, &mut b10).unwrap();
+    assert_eq!(
+        b10,
+        [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0x3f],
+        "栈底 1.5 落 m80（exp 0x3FFF）"
+    );
+    assert_eq!(c.x87_top, 0, "三次 FSTP 弹空后 TOP 回 0");
+    assert_eq!(c.x87_tag, 0xffff);
+    assert_eq!(c.regs[RAX] & 0xffff, 0, "三次 FSTP 后状态字为 0");
+}
+
+#[test]
+fn x87_fld_fxch_fstp_register_forms() {
+    let (c, _, s) = run_with(
+        &[
+            0xdb, 0xe3, // FINIT
+            0xd9, 0x07, // FLD m32 [rdi] = 1.5 → top 7
+            0xd9, 0x47, 0x04, // FLD m32 [rdi+4] = 2.0 → top 6
+            0xd9, 0xc1, // FLD ST(1) 复制 1.5 → top 5
+            0xd9, 0xc9, // FXCH ST(1) → ST0=2.0, ST1=1.5
+            0xdd, 0xd9, // FSTP ST(1)：ST1←2.0 后弹栈 → top 6
+            0xdf, 0xe0, // FNSTSW AX
+            0xf4,
+        ],
+        |c_, m_| {
+            c_.regs[RDI] = 0x9100;
+            m_.write(0x9100, &1.5f32.to_le_bytes()).unwrap();
+            m_.write(0x9104, &2.0f32.to_le_bytes()).unwrap();
+        },
+    );
+    halted(&s, "x87 寄存器形态");
+    assert_eq!(c.x87_top, 6);
+    assert_eq!(c.x87_sw, 0x3000, "TOP=6（0x3000）、C1 被清零、无异常位");
+    assert_eq!(c.regs[RAX] & 0xffff, 0x3000, "FNSTSW AX 与状态字一致");
+    assert_eq!(
+        c.x87_st[6],
+        x87_val(0x4000, 0x8000_0000_0000_0000),
+        "ST(0)=2.0"
+    );
+    assert_eq!(
+        c.x87_st[7],
+        x87_val(0x3fff, 0xc000_0000_0000_0000),
+        "ST(1)=1.5"
+    );
+    assert_eq!(c.x87_tag, 0x0fff, "槽 5 空（tag 3），槽 6/7 有效（tag 0）");
+}
+
+#[test]
+fn x87_arith_register_forms_d8_dc_de() {
+    let six = x87_val(0x4001, 0xc000_0000_0000_0000);
+    let three = x87_val(0x4000, 0xc000_0000_0000_0000);
+    let nine = x87_val(0x4002, 0x9000_0000_0000_0000);
+    let eighteen = x87_val(0x4003, 0x9000_0000_0000_0000);
+    let neg_three = three | (1u128 << 79);
+    let half = x87_val(0x3ffe, 0x8000_0000_0000_0000);
+    let two = x87_val(0x4000, 0x8000_0000_0000_0000);
+
+    // D8 /r：ST(0) op ST(1) → ST(0)，不弹栈（前两次 FLD 后 top=6）。
+    for (modrm, want, name) in [
+        (0xc1u8, nine, "FADD ST0,ST1 = 3+6"),
+        (0xc9, eighteen, "FMUL ST0,ST1 = 3×6"),
+        (0xe1, neg_three, "FSUB ST0,ST1 = 3−6"),
+        (0xe9, three, "FSUBR ST0,ST1 = 6−3"),
+        (0xf1, half, "FDIV ST0,ST1 = 3/6"),
+        (0xf9, two, "FDIVR ST0,ST1 = 6/3"),
+    ] {
+        let (c, s) = run_x87_pair(&[0xd8, modrm], six, three);
+        halted(&s, name);
+        assert_eq!(c.x87_top, 6, "{name} 不弹栈");
+        assert_eq!(x87_top(&c), want, "{name}");
+    }
+
+    // DC /r：ST(1) op ST(0) → ST(1)，不弹栈；ST(0) 保持 3.0。
+    for (modrm, want, name) in [
+        (0xc1u8, nine, "DC FADD ST1,ST0 = 6+3"),
+        (0xc9, eighteen, "DC FMUL ST1,ST0 = 6×3"),
+        (0xe1, neg_three, "DC FSUBR ST1,ST0 = 3−6"),
+        (0xe9, three, "DC FSUB ST1,ST0 = 6−3"),
+        (0xf1, half, "DC FDIVR ST1,ST0 = 3/6"),
+        (0xf9, two, "DC FDIV ST1,ST0 = 6/3"),
+    ] {
+        let (c, s) = run_x87_pair(&[0xdc, modrm], six, three);
+        halted(&s, name);
+        assert_eq!(c.x87_top, 6, "{name} 不弹栈");
+        assert_eq!(c.x87_st[6], three, "{name} 的 ST(0) 不变");
+        assert_eq!(c.x87_st[7], want, "{name}");
+    }
+
+    // DE /r：同 DC 结果后弹栈；弹栈后结果即新 ST(0)（top=7）。
+    for (modrm, want, name) in [
+        (0xc1u8, nine, "DE FADDP = 6+3"),
+        (0xc9, eighteen, "DE FMULP = 6×3"),
+        (0xe1, neg_three, "DE FSUBRP = 3−6"),
+        (0xe9, three, "DE FSUBP = 6−3"),
+        (0xf1, half, "DE FDIVRP = 3/6"),
+        (0xf9, two, "DE FDIVP = 6/3"),
+    ] {
+        let (c, s) = run_x87_pair(&[0xde, modrm], six, three);
+        halted(&s, name);
+        assert_eq!(c.x87_top, 7, "{name} 弹栈一次");
+        assert_eq!(x87_top(&c), want, "{name}");
+        assert_eq!(c.x87_tag, 0x3fff, "{name}：被弹槽 6 置空（tag 3）");
+    }
+}
+
+#[test]
+fn x87_arith_memory_forms_d8_m32_and_dc_m64() {
+    let six = x87_val(0x4001, 0xc000_0000_0000_0000);
+    let three = x87_val(0x4000, 0xc000_0000_0000_0000);
+    let nine = x87_val(0x4002, 0x9000_0000_0000_0000);
+    let eighteen = x87_val(0x4003, 0x9000_0000_0000_0000);
+    let neg_three = three | (1u128 << 79);
+    let half = x87_val(0x3ffe, 0x8000_0000_0000_0000);
+    let two = x87_val(0x4000, 0x8000_0000_0000_0000);
+    let m32 = 3.0f32.to_le_bytes();
+    let m64 = 3.0f64.to_le_bytes();
+
+    // D8 /r m32：ST(0) op m32 → ST(0)。
+    for (modrm, want, name) in [
+        (0x07u8, nine, "D8 FADD m32"),
+        (0x0f, eighteen, "D8 FMUL m32"),
+        (0x27, three, "D8 FSUB m32 = 6−3"),
+        (0x2f, neg_three, "D8 FSUBR m32 = 3−6"),
+        (0x37, two, "D8 FDIV m32 = 6/3"),
+        (0x3f, half, "D8 FDIVR m32 = 3/6"),
+    ] {
+        let (c, s) = run_x87_mem_arith(&[0xd8, modrm], six, &m32);
+        halted(&s, name);
+        assert_eq!(c.x87_top, 7, "{name} 不改变 TOP");
+        assert_eq!(x87_top(&c), want, "{name}");
+    }
+
+    // DC /r m64：ST(0) op m64 → ST(0)。
+    for (modrm, want, name) in [
+        (0x07u8, nine, "DC FADD m64"),
+        (0x0f, eighteen, "DC FMUL m64"),
+        (0x27, three, "DC FSUB m64 = 3−6"),
+        (0x2f, neg_three, "DC FSUBR m64 = 6−3"),
+        (0x37, two, "DC FDIV m64 = 6/3"),
+        (0x3f, half, "DC FDIVR m64 = 3/6"),
+    ] {
+        let (c, s) = run_x87_mem_arith(&[0xdc, modrm], six, &m64);
+        halted(&s, name);
+        assert_eq!(c.x87_top, 7, "{name} 不改变 TOP");
+        assert_eq!(x87_top(&c), want, "{name}");
+    }
+}
+
+#[test]
+fn x87_unsupported_forms_register_high_byte_opcode_and_clean_run_stays_empty() {
+    // 干净运行：只含已支持形态，不得往 unsupported_opcodes 写入任何条目。
+    let (c, _, s) = run_with(&[0xdb, 0xe3, 0xd9, 0x07, 0xdf, 0xe0, 0xf4], |c_, m_| {
+        c_.regs[RDI] = 0x9100;
+        m_.write(0x9100, &1.5f32.to_le_bytes()).unwrap();
+    });
+    halted(&s, "x87 已支持形态");
+    assert!(
+        c.unsupported_opcodes.is_empty(),
+        "已实现的 x87 形态不得进报表: {:?}",
+        c.unsupported_opcodes
+    );
+
+    // 未实现形态：Fault，并以 (op as u16)<<8 | ModRM 精确登记。
+    for (bytes, key, label) in [
+        (vec![0xd8u8, 0x17], 0xd817u16, "D8 /2 FCOM m32"),
+        (vec![0xd8, 0x1f], 0xd81f, "D8 /3 FCOMP m32"),
+        (vec![0xdc, 0x17], 0xdc17, "DC /2 FCOM m64"),
+        (vec![0xd9, 0xe8], 0xd9e8, "D9 /5 mod3 FLD1"),
+        (vec![0xda, 0xc1], 0xdac1, "DA FCMOVB"),
+        (vec![0xdb, 0xe2], 0xdbe2, "DB FNCLEX"),
+        (vec![0xde, 0x07], 0xde07, "DE /0 m16 FIADD"),
+        (vec![0xdf, 0xc1], 0xdfc1, "DF 未实现形态"),
+    ] {
+        let mut code = bytes.clone();
+        code.push(0xf4);
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 应 Fault");
+        assert_eq!(
+            c.unsupported_opcodes.iter().copied().collect::<Vec<_>>(),
+            vec![key],
+            "{label} 的登记编码应为 (op<<8)|ModRM = {key:#06x}"
+        );
+    }
+}
+
+#[test]
+fn x87_empty_and_full_stack_fault_fail_closed() {
+    // 空栈 FSTP m80：Fault 并置 IE|SF（#IS 未建模 → fail-closed，不静默继续）。
+    let (c, _, s) = run_with(&[0xdb, 0x3f, 0xf4], |c_, _| c_.regs[RDI] = 0x9100);
+    assert!(matches!(s, Step::Fault(_)), "空栈 FSTP m80 应 Fault");
+    assert_eq!(c.x87_sw & 0x41, 0x41, "空栈读取置 IE|SF");
+
+    // 空栈 FLD ST(0) / FXCH ST(1) / FSTP ST(1) 同样 Fault。
+    for bytes in [vec![0xd9u8, 0xc0], vec![0xd9, 0xc9], vec![0xdd, 0xd9]] {
+        let mut code = bytes.clone();
+        code.push(0xf4);
+        let (_, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{bytes:02x?} 在空栈上应 Fault");
+    }
+
+    // 连续 8 次 FLD 填满 8 槽后，第 9 次压栈 → 栈溢出 Fault 并置 IE|SF。
+    let mut code = vec![0xdb, 0xe3]; // FINIT
+    for _ in 0..9 {
+        code.extend_from_slice(&[0xd9, 0x07]); // FLD m32 [rdi]
+    }
+    code.push(0xf4);
+    let (c, _, s) = run_with(&code, |c_, m_| {
+        c_.regs[RDI] = 0x9100;
+        m_.write(0x9100, &1.5f32.to_le_bytes()).unwrap();
+    });
+    assert!(matches!(s, Step::Fault(_)), "第 9 次 FLD 应栈溢出 Fault");
+    assert_eq!(c.x87_sw & 0x41, 0x41, "栈溢出置 IE|SF");
+    assert_eq!(c.x87_top, 0, "溢出前 8 槽已压满，TOP 环绕到 0");
+}

@@ -124,14 +124,17 @@ jobs:
           echo "$clean" | grep -q '"cases":110'
           echo "$clean" | grep -q '"diffs":0,"equal":true,"reports":'
           # 0.57.0 / 0.58.0：Unicorn 2.1.4 对 VEX FMA3 报 UC_ERR_INSN_INVALID（真后端能力
-          # 缺失，不是编码错误）。桥接脚本显式跳过 vex_fma3_scalar / vex_fma3_packed /
-          # vex_fma3_addsub 三个 case（白名单，stderr 打出 skipped），因此真后端差分仍是
-          # 110 case 全相等；FMA3 的正确性由 FVECT3/FVECT4 表（Python 独立复算 + libm /
-          # 真机探针交叉验证）与 float_vectors_fma / float_vectors_fma_addsub 测试保证
-          # （ADR 0057 / 0058：FMA3 无 Unicorn 真后端）。
+          # 缺失，不是编码错误）。0.59.0：Unicorn 的 x87 控制字 PC/RC 不生效且 PFBT v1
+          # 无 x87 状态字段，x87 不能作真后端差分。桥接脚本显式跳过 vex_fma3_scalar /
+          # vex_fma3_packed / vex_fma3_addsub / x87_fpu_subset 四个 case（白名单，stderr
+          # 打出 skipped），因此真后端差分仍是 110 case 全相等；FMA3 的正确性由
+          # FVECT3/FVECT4 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5 5331 行表
+          # （Python 独立复算 + 真机 x87 探针逐行一致）与 float_vectors_x87 测试保证
+          # （ADR 0057 / 0058 / 0059：FMA3 / x87 无 Unicorn 真后端）。
           test -f ./unicorn.pfbt
           ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 3 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub'
+          ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 4 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
@@ -1499,12 +1502,15 @@ jobs:
           PANOPT_BIN: ../target/release/panopt
           PANOPT_LIB: ../target/release/libpanopt_capi.so
         run: python3 -m unittest discover -s tests -v
-      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2，不重跑生成器）
+      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2 / 0.59.0 FVECT5，不重跑生成器）
         run: |
-          python3 -m py_compile differential/float_vectors.py differential/float_vectors_ext.py
+          python3 -m py_compile differential/float_vectors.py differential/float_vectors_ext.py \
+            differential/float_vectors_x87.py
           python3 differential/float_vectors.py --verify differential/float_vectors.json
           python3 differential/float_vectors_ext.py --verify differential/float_vectors_ext.json
-          cargo test -p panopt-cpu --test float_vectors --test float_vectors_ext
+          python3 differential/float_vectors_x87.py --verify differential/float_vectors_x87.json
+          cargo test -p panopt-cpu --test float_vectors --test float_vectors_ext \
+            --test float_vectors_x87
       - name: Gate 5d · 10 个可运行示例
         working-directory: python
         env:

@@ -12,6 +12,7 @@ pub mod foreign;
 pub mod memory;
 pub mod replay;
 pub mod x86;
+mod x87;
 
 pub use backend::{CpuBackend, Interpreted};
 pub use memory::{GuestMemory, MemError, Snapshot, WriteThenExec};

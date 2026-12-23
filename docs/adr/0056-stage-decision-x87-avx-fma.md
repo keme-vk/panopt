@@ -143,3 +143,12 @@
 | 之后 | AVX 过渡段：VEX 前缀解码 + VEX 化的 SSE 标量/128 位（不改 `Cpu.xmm` 类型）+ YMM 高半的独立 `[u128;16]` + 128 位 VEX 清零语义 | 视拍板 |
 
 **本版不改任何代码行为、不新增指令、不动 golden/case 数。** 下一版从哪里起步由你拍板。
+
+## 0.59.0 进度注记（2026-12-23）
+
+- FMA3 已收口：0.57.0（48 形态 + FVECT3，ADR 0057）+ 0.58.0（12 addsub 形态 + REG-015/016 + FVECT4，ADR 0058）。
+- **x87 四则子集已落地**（0.59.0，ADR 0059）：FLD/FSTP（m32/m64/m80）、FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR
+  （D8/DC/DE 的 ST(i) 与 D8/DC 的 m32/m64）、FLDCW/FNSTCW/FNSTSW、FINIT/FNINIT、FXCH、FLD/FSTP ST(i)；
+  8×80 位槽 + TOP + 控制字 + 状态字 + tag；FVECT5 5331 行（Python 独立复算 + 真机探针 5331/5331 一致）。
+  **x87 无 Unicorn 真后端**（控制字 PC/RC 不生效、PFBT v1 无 x87 状态字段），与 FMA3 同口径。
+- 下一步按本 ADR 的顺序：x87 比较/条件码 + FILD/FISTP（建议 0.60.0）→ AVX 最后（需先改 `Cpu.xmm` 类型）。

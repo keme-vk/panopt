@@ -81,7 +81,8 @@ pub struct Cpu {
     pub cpuid_edx: u32,
     /// 0.27.0 / WP3.7：本次执行**命中但未实现**的 opcode 集合。
     ///
-    /// 编码：单字节 = `opcode`；0F 双字节 = `0x0f00 | op2`。
+    /// 编码：单字节 = `opcode`；0F 双字节 = `0x0f00 | op2`；
+    /// x87（0.59.0 起）未实现形态 = `((op as u16) << 8) | ModRM`（如 `0xd9c0`）。
     /// 已实现的 opcode 绝不进这个集合 —— 报表回答的是「样本用到了哪些我们跑不了」，
     /// 不是「样本用到了哪些指令」。
     pub unsupported_opcodes: std::collections::BTreeSet<u16>,
@@ -93,6 +94,16 @@ pub struct Cpu {
     /// 调用方（OS 层 / 差分）看到该标志后知道是**异常而非未实现**。
     /// 其余指令（含 MOVLPS/HPS/LPD/HPD、MOVUPS 家族）**不做对齐检查**。
     pub pending_exception: Option<String>,
+    /// 0.59.0 / WP3.7：x87 80 位数据寄存器（物理栈槽，低 80 位有效；ST(i) = x87_st[(top+i)&7]）。
+    pub x87_st: [u128; 8],
+    /// x87 栈顶 TOP（0..=7；镜像在状态字 bits 13..11）。
+    pub x87_top: u8,
+    /// x87 控制字（FLDCW 按真机掩码写入；FINIT 复位 0x037F）。
+    pub x87_cw: u16,
+    /// x87 状态字（完整 16 位，含 TOP 位；bit15=0）。
+    pub x87_sw: u16,
+    /// x87 tag word（2 位/物理槽：0=valid 1=zero 2=special 3=empty；FINIT=0xFFFF）。
+    pub x87_tag: u16,
 }
 
 impl Default for Cpu {
@@ -116,6 +127,11 @@ impl Cpu {
             cpuid_edx: 0x4965_6e69, // "ineI"
             unsupported_opcodes: std::collections::BTreeSet::new(),
             pending_exception: None,
+            x87_st: [0; 8],
+            x87_top: 0,
+            x87_cw: crate::x87::DEFAULT_CW,
+            x87_sw: 0,
+            x87_tag: 0xFFFF,
         }
     }
 
@@ -2762,8 +2778,407 @@ impl Cpu {
         }
     }
 
-    // 0.27.0 / WP3.7：新增 rep 前缀后达到 8 参数。把 (rex, width, rep, start)
-    // 打包成解码上下文会多一层间接、反而模糊语义；此处保留显式参数并豁免 lint。
+    // ---- 0.59.0 / WP3.7：x87 FPU 最小子集辅助（物理栈槽 + TOP + 状态/控制字）----
+
+    fn x87_read_st(&mut self, i: u8) -> Result<u128, String> {
+        let phys = ((self.x87_top + i) & 7) as usize;
+        if (self.x87_tag >> (phys * 2)) & 3 == 3 {
+            self.x87_sw |= crate::x87::IE | crate::x87::SF;
+            return Err(format!(
+                "x87 读空栈寄存器 ST({i})（#IS 未建模，fail-closed）"
+            ));
+        }
+        Ok(self.x87_st[phys])
+    }
+
+    fn x87_tag_of(v: u128) -> u16 {
+        match crate::x87::classify(v) {
+            crate::x87::Class::Zero => 1,
+            crate::x87::Class::Normal | crate::x87::Class::Denorm => 0,
+            _ => 2,
+        }
+    }
+
+    fn x87_put_slot(&mut self, phys: u8, v: u128) {
+        let p = (phys & 7) as usize;
+        self.x87_st[p] = v & crate::x87::MASK80;
+        let tag = Self::x87_tag_of(v);
+        let sh = (phys & 7) as u32 * 2;
+        self.x87_tag = (self.x87_tag & !(3u16 << sh)) | (tag << sh);
+    }
+
+    fn x87_set_st(&mut self, i: u8, v: u128) {
+        let phys = (self.x87_top + i) & 7;
+        self.x87_put_slot(phys, v);
+    }
+
+    fn x87_set_top(&mut self, top: u8) {
+        self.x87_top = top & 7;
+        self.x87_sw = (self.x87_sw & !0x3800) | ((self.x87_top as u16) << 11);
+    }
+
+    /// 应用一次模型运算返回的标志：旧粘滞位（低 6 位）与 TOP 保留，C0..C3 重写
+    /// （模型只产生 C1；真机探针：算术/舍入类会重写 C1，FLD/FXCH 等清零 C1）。
+    fn x87_apply_flags(&mut self, fl: u16) {
+        let keep = self.x87_sw & (0x003F | 0x3800);
+        self.x87_sw = keep | (fl & !0x3800);
+    }
+
+    fn x87_clear_c1(&mut self) {
+        self.x87_sw &= !crate::x87::C1;
+    }
+
+    fn x87_push(&mut self, v: u128) -> Result<(), String> {
+        let dst = (self.x87_top + 7) & 7;
+        let sh = dst as u32 * 2;
+        if (self.x87_tag >> sh) & 3 != 3 {
+            self.x87_sw |= crate::x87::IE | crate::x87::SF;
+            return Err("x87 栈溢出（#IS 未建模，fail-closed）".into());
+        }
+        self.x87_set_top(dst);
+        self.x87_put_slot(dst, v);
+        Ok(())
+    }
+
+    fn x87_pop(&mut self) {
+        let old = self.x87_top;
+        self.x87_set_top(old.wrapping_add(1) & 7);
+        let sh = old as u32 * 2;
+        self.x87_tag = (self.x87_tag & !(3u16 << sh)) | (3u16 << sh);
+    }
+
+    fn x87_unsupported(&mut self, op: u8, modrm: u8, start: u64) -> Exec {
+        self.unsupported_opcodes
+            .insert(((op as u16) << 8) | modrm as u16);
+        Exec::Fault(format!(
+            "未实现 x87 形态 0x{op:02x} {modrm:02x} @{start:#x}"
+        ))
+    }
+
+    /// 0.59.0 / WP3.7：x87（D8..DF）子集执行。
+    ///
+    /// 支持的形态：FLD/FSTP（m32/m64/m80）、FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR 的
+    /// m32/m64 与 ST(i) 形式、FADDP/FSUBP/FSUBRP/FMULP/FDIVP/FDIVRP、
+    /// FXCH、FLDCW/FNSTCW、FINIT/FNINIT、FNSTSW m16/AX、FLD/FSTP ST(i)。
+    /// 其余 x87 形态一律返回 Fault 并以 `(op<<8)|ModRM` 登记进 `unsupported_opcodes`。
+    fn exec_x87(
+        &mut self,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        use crate::x87::{self, ArithOp};
+        let b = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("x87 ModRM 截断".into()),
+        };
+        let mod_ = b >> 6;
+        let reg = (b >> 3) & 7;
+        let rm = b & 7;
+        let rip_next = start.wrapping_add(c.p as u64);
+        let kind_mem = |r: u8| -> Option<ArithOp> {
+            match r {
+                0 => Some(ArithOp::Fadd),
+                1 => Some(ArithOp::Fmul),
+                4 => Some(ArithOp::Fsub),
+                5 => Some(ArithOp::Fsubr),
+                6 => Some(ArithOp::Fdiv),
+                7 => Some(ArithOp::Fdivr),
+                _ => None,
+            }
+        };
+        let kind_d8 = |r: u8| -> Option<ArithOp> {
+            match r {
+                0 => Some(ArithOp::Fadd),
+                1 => Some(ArithOp::Fmul),
+                4 => Some(ArithOp::Fsub),
+                5 => Some(ArithOp::Fsubr),
+                6 => Some(ArithOp::Fdiv),
+                7 => Some(ArithOp::Fdivr),
+                _ => None,
+            }
+        };
+        // DC/DE 的 reg 字段：4=FSUBR、5=FSUB、6=FDIVR、7=FDIV（方向与 D8 相反）。
+        let kind_dcde = |r: u8| -> Option<ArithOp> {
+            match r {
+                0 => Some(ArithOp::Fadd),
+                1 => Some(ArithOp::Fmul),
+                4 => Some(ArithOp::Fsubr),
+                5 => Some(ArithOp::Fsub),
+                6 => Some(ArithOp::Fdivr),
+                7 => Some(ArithOp::Fdiv),
+                _ => None,
+            }
+        };
+        if mod_ != 3 {
+            let ea = match self.ea_operand(c, rex, mod_, rm) {
+                Some(o) => o,
+                None => return Exec::Fault("x87 寻址截断".into()),
+            };
+            let addr = match self.op_addr(&ea, rip_next) {
+                Some(a) => a,
+                None => return Exec::Fault("x87 寻址失败".into()),
+            };
+            match (op, reg) {
+                (0xd8, r) => {
+                    let kind = match kind_mem(r) {
+                        Some(k) => k,
+                        None => return self.x87_unsupported(op, b, start),
+                    };
+                    let w = match mem.read_u32(addr) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(format!("x87 m32 读取失败: {e}")),
+                    };
+                    let (mv, conv) = x87::fld32(w);
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (res, fl) = x87::arith(kind, s0, mv, self.x87_cw);
+                    self.x87_apply_flags(conv | fl);
+                    self.x87_set_st(0, res);
+                    Exec::Normal
+                }
+                (0xdc, r) => {
+                    let kind = match kind_mem(r) {
+                        Some(k) => k,
+                        None => return self.x87_unsupported(op, b, start),
+                    };
+                    let w = match mem.read_u64(addr) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(format!("x87 m64 读取失败: {e}")),
+                    };
+                    let (mv, conv) = x87::fld64(w);
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (res, fl) = x87::arith(kind, s0, mv, self.x87_cw);
+                    self.x87_apply_flags(conv | fl);
+                    self.x87_set_st(0, res);
+                    Exec::Normal
+                }
+                (0xd9, 0) => {
+                    let w = match mem.read_u32(addr) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(format!("x87 FLD m32 读取失败: {e}")),
+                    };
+                    let (v, fl) = x87::fld32(w);
+                    self.x87_apply_flags(fl);
+                    match self.x87_push(v) {
+                        Ok(()) => Exec::Normal,
+                        Err(e) => Exec::Fault(e),
+                    }
+                }
+                (0xd9, 3) => {
+                    let v = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (w, fl) = x87::fst32(v, self.x87_cw);
+                    if let Err(e) = mem.write_u32(addr, w) {
+                        return Exec::Fault(format!("x87 FSTP m32 写入失败: {e}"));
+                    }
+                    self.x87_apply_flags(fl);
+                    self.x87_pop();
+                    Exec::Normal
+                }
+                (0xd9, 5) => {
+                    let mut buf = [0u8; 2];
+                    if let Err(e) = mem.read(addr, &mut buf) {
+                        return Exec::Fault(format!("x87 FLDCW 读取失败: {e}"));
+                    }
+                    self.x87_cw = x87::sanitize_cw(u16::from_le_bytes(buf));
+                    Exec::Normal
+                }
+                (0xd9, 7) => {
+                    if let Err(e) = mem.write(addr, &self.x87_cw.to_le_bytes()) {
+                        return Exec::Fault(format!("x87 FNSTCW 写入失败: {e}"));
+                    }
+                    Exec::Normal
+                }
+                (0xdd, 0) => {
+                    let w = match mem.read_u64(addr) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(format!("x87 FLD m64 读取失败: {e}")),
+                    };
+                    let (v, fl) = x87::fld64(w);
+                    self.x87_apply_flags(fl);
+                    match self.x87_push(v) {
+                        Ok(()) => Exec::Normal,
+                        Err(e) => Exec::Fault(e),
+                    }
+                }
+                (0xdd, 3) => {
+                    let v = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (w, fl) = x87::fst64(v, self.x87_cw);
+                    if let Err(e) = mem.write_u64(addr, w) {
+                        return Exec::Fault(format!("x87 FSTP m64 写入失败: {e}"));
+                    }
+                    self.x87_apply_flags(fl);
+                    self.x87_pop();
+                    Exec::Normal
+                }
+                (0xdd, 7) => {
+                    if let Err(e) = mem.write(addr, &self.x87_sw.to_le_bytes()) {
+                        return Exec::Fault(format!("x87 FNSTSW 写入失败: {e}"));
+                    }
+                    Exec::Normal
+                }
+                (0xdb, 5) => {
+                    let mut buf = [0u8; 16];
+                    if let Err(e) = mem.read(addr, &mut buf[..10]) {
+                        return Exec::Fault(format!("x87 FLD m80 读取失败: {e}"));
+                    }
+                    let v = u128::from_le_bytes(buf) & x87::MASK80;
+                    self.x87_clear_c1();
+                    match self.x87_push(v) {
+                        Ok(()) => Exec::Normal,
+                        Err(e) => Exec::Fault(e),
+                    }
+                }
+                (0xdb, 7) => {
+                    let v = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let bytes = v.to_le_bytes();
+                    if let Err(e) = mem.write(addr, &bytes[..10]) {
+                        return Exec::Fault(format!("x87 FSTP m80 写入失败: {e}"));
+                    }
+                    self.x87_clear_c1();
+                    self.x87_pop();
+                    Exec::Normal
+                }
+                _ => self.x87_unsupported(op, b, start),
+            }
+        } else {
+            match (op, reg) {
+                (0xd9, 0) => {
+                    let v = match self.x87_read_st(rm) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    self.x87_clear_c1();
+                    match self.x87_push(v) {
+                        Ok(()) => Exec::Normal,
+                        Err(e) => Exec::Fault(e),
+                    }
+                }
+                (0xd9, 1) => {
+                    if let Err(e) = self.x87_read_st(0).and_then(|_| self.x87_read_st(rm)) {
+                        return Exec::Fault(e);
+                    }
+                    let p0 = self.x87_top;
+                    let pi = (self.x87_top + rm) & 7;
+                    if p0 != pi {
+                        self.x87_st.swap(p0 as usize, pi as usize);
+                        let s0 = (p0 as u32) * 2;
+                        let si = (pi as u32) * 2;
+                        let t0 = (self.x87_tag >> s0) & 3;
+                        let ti = (self.x87_tag >> si) & 3;
+                        self.x87_tag = (self.x87_tag & !(3u16 << s0)) | (ti << s0);
+                        self.x87_tag = (self.x87_tag & !(3u16 << si)) | (t0 << si);
+                    }
+                    self.x87_clear_c1();
+                    Exec::Normal
+                }
+                (0xdd, 3) => {
+                    let v = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    if rm != 0 {
+                        if let Err(e) = self.x87_read_st(rm) {
+                            return Exec::Fault(e);
+                        }
+                        self.x87_set_st(rm, v);
+                    }
+                    self.x87_clear_c1();
+                    self.x87_pop();
+                    Exec::Normal
+                }
+                (0xd8, r) if kind_d8(r).is_some() => {
+                    let kind = match kind_d8(r) {
+                        Some(k) => k,
+                        None => unreachable!(),
+                    };
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let si = match self.x87_read_st(rm) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (res, fl) = x87::arith(kind, s0, si, self.x87_cw);
+                    self.x87_apply_flags(fl);
+                    self.x87_set_st(0, res);
+                    Exec::Normal
+                }
+                (0xdc, r) if kind_dcde(r).is_some() => {
+                    let kind = match kind_dcde(r) {
+                        Some(k) => k,
+                        None => unreachable!(),
+                    };
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let si = match self.x87_read_st(rm) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (res, fl) = x87::arith(kind, si, s0, self.x87_cw);
+                    self.x87_apply_flags(fl);
+                    self.x87_set_st(rm, res);
+                    Exec::Normal
+                }
+                (0xde, r) if kind_dcde(r).is_some() => {
+                    let kind = match kind_dcde(r) {
+                        Some(k) => k,
+                        None => unreachable!(),
+                    };
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let si = match self.x87_read_st(rm) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (res, fl) = x87::arith(kind, si, s0, self.x87_cw);
+                    self.x87_apply_flags(fl);
+                    self.x87_set_st(rm, res);
+                    self.x87_pop();
+                    Exec::Normal
+                }
+                (0xdb, 4) if b == 0xe3 => {
+                    // FINIT / FNINIT（DB E3）：控制字 0x037F、状态字清 0、栈空。
+                    self.x87_cw = x87::DEFAULT_CW;
+                    self.x87_sw = 0;
+                    self.x87_top = 0;
+                    self.x87_st = [0; 8];
+                    self.x87_tag = 0xFFFF;
+                    Exec::Normal
+                }
+                (0xdf, 4) if b == 0xe0 => {
+                    // FNSTSW AX
+                    self.regs[RAX] = (self.regs[RAX] & !0xFFFF) | self.x87_sw as u64;
+                    Exec::Normal
+                }
+                _ => self.x87_unsupported(op, b, start),
+            }
+        }
+    }
+
+    // 0.27.0 / WP3.7：新增 rep 前缀后达到 8 参数；0.59.0 新增 x87 子集辅助后仍保持
+    // 显式参数（打包成上下文会多一层间接、反而模糊语义），此处保留并豁免 lint。
     #[allow(clippy::too_many_arguments)]
     fn exec_opcode(
         &mut self,
@@ -3476,6 +3891,9 @@ impl Cpu {
 
             // ---- 0F 扩展 ----
             0x0f => self.exec_0f(c, rex, width, opsize16, rep, mem, start),
+
+            // ---- 0.59.0 / WP3.7：x87 FPU 最小子集（D8..DF）----
+            0xd8..=0xdf => self.exec_x87(op, c, rex, mem, start),
 
             // ---- 0.57.0 / WP3.7：VEX 前缀（FMA3，128 位 XMM 形态）----
             //
@@ -4299,9 +4717,14 @@ impl Cpu {
         if mod_ == 3 {
             return Some((reg, Operand::Reg(rm | if rex & 1 != 0 { 8 } else { 0 })));
         }
+        Some((reg, self.ea_operand(c, rex, mod_, rm)?))
+    }
+
+    /// 0.59.0：ModRM 的内存寻址部分（mod != 3），与 x87 专用解码共用。
+    fn ea_operand(&self, c: &mut Code<'_>, rex: u8, mod_: u8, rm: u8) -> Option<Operand> {
         if mod_ == 0 && rm == 5 {
             let disp = c.i32()? as i64;
-            return Some((reg, Operand::RipRel(disp)));
+            return Some(Operand::RipRel(disp));
         }
         let mut base: u64 = 0;
         let mut has_base = true;
@@ -4330,7 +4753,7 @@ impl Cpu {
         let addr = if has_base { base } else { 0 }
             .wrapping_add(index)
             .wrapping_add(disp as u64);
-        Some((reg, Operand::Mem(addr)))
+        Some(Operand::Mem(addr))
     }
 
     fn op_addr(&self, op: &Operand, rip_next: u64) -> Option<u64> {

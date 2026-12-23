@@ -457,6 +457,18 @@ const SSE_FP_FMA_ADDSUB: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// 0.59.0 / WP3.7：x87 FPU 最小子集差分数据（0x5A 字节）。
+/// +0x00 80 位 2.0；+0x10 80 位 3.0；+0x20 Part1 输出（10 字节）；+0x30 控制字 0x0A7F
+/// （PC=53 位、RC=向 +inf）；+0x40 f64 0.5；+0x48 f32 1.5；+0x50 Part2 输出（10 字节）。
+const X87_FPU_DATA: &[u8] = &[
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x7F, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x3F, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// 0.49.0 / WP3.7：SSE 打包浮点差分数据（A32/B32/A64/B64 各 16 字节）。
 /// f32：A=[1,2,3,4] B=[2,2,1,2]；f64：A=[1,2] B=[3,4]。
 const SSE_PACKED_FP: &[u8] = &[
@@ -1876,6 +1888,40 @@ static CASES: &[ProgramCase] = &[
             0xF4,
         ],
         SSE_FP_FMA_ADDSUB,
+        NO_REGS,
+    ),
+    // 0.59.0 / WP3.7：x87 FPU 最小子集（80 位栈 + 控制字 + 四则 + 转换 + 状态字）。
+    // Unicorn 2.1.4 控制字 PC/RC 不生效且 PFBT v1 无 x87 状态字段 → 白名单跳过；
+    // 结果由 FVECT5 5331 行 + 真机探针 + float_vectors_x87 测试锚定（ADR 0059）。
+    case(
+        "x87_fpu_subset",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            // --- Part1：FINIT/FLDCW(0x0A7F: PC=53, RC=+inf)/FLD m80/FDIV/FNSTSW AX/FSTP m80
+            0xDB, 0xE3, // finit
+            0xD9, 0x6A, 0x30, // fldcw [rdx+0x30]
+            0xDB, 0x6A, 0x10, // fld m80 [rdx+0x10] ← 3.0
+            0xDB, 0x2A, // fld m80 [rdx] ← 2.0
+            0xD8, 0xF1, // fdiv st(0),st(1) → 2/3 @PC53+inf = 3FFEAAAAAAAAAAAAB000
+            0xDF, 0xE0, // fnstsw ax → 0x3220（TOP=6; PE|C1）
+            0x89, 0xC1, // mov ecx,eax ← 语义档观察状态字
+            0xDB, 0x7A, 0x20, // fstp m80 [rdx+0x20]
+            0x48, 0x8B, 0x7A, 0x20, // mov rdi,[rdx+0x20] ← aaaaaaaaaaaab000
+            0x0F, 0xB7, 0x72, 0x28, // movzx esi,word [rdx+0x28] ← 3ffe
+            // --- Part2：FADD m32 + FXCH + DC 方向 + FSTP ST(0) + FSTP m80
+            0xDB, 0xE3, // finit
+            0xDB, 0x6A, 0x10, // fld m80 3.0
+            0xD8, 0x42, 0x48, // fadd m32 [rdx+0x48] (1.5) → 4.5
+            0xDB, 0x2A, // fld m80 2.0 → ST0=2, ST1=4.5
+            0xD9, 0xC9, // fxch st(1) → ST0=4.5, ST1=2
+            0xDC, 0xF1, // fdivr st(1),st → ST1=4.5/2=2.25
+            0xDD, 0xD8, // fstp st(0) 丢弃 4.5 → ST0=2.25
+            0xDB, 0x7A, 0x50, // fstp m80 [rdx+0x50] → 400090000000000000
+            0x48, 0x8B, 0x42, 0x50, // mov rax,[rdx+0x50] ← 9000000000000000
+            0x0F, 0xB7, 0x5A, 0x58, // movzx ebx,word [rdx+0x58] ← 4000
+            0xF4,
+        ],
+        X87_FPU_DATA,
         NO_REGS,
     ),
 ];
@@ -4217,6 +4263,59 @@ mod tests {
         );
         assert_eq!(r[9] as u32, 0x4479_c000, "231 addsub lane0 = 999.0");
         assert_eq!(r[10] as u32, 0x447a_4000, "231 subadd lane0 = 1001.0");
+    }
+
+    /// 0.59.0 / d40：篡改 x87_fpu_subset 的状态字（ECX=0x3220）一个位，语义档必抓。
+    #[test]
+    fn d40_semantic_profile_detects_tampered_x87_status_word() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_subset").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RCX] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "x87 状态字篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[1]"));
+    }
+
+    /// 0.59.0 / d40：篡改 x87_fpu_subset 的结果尾数（RDI=0xAAAAAAAAAAAAB000）一个位，
+    /// 语义档必抓。
+    #[test]
+    fn d40_semantic_profile_detects_tampered_x87_mantissa() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_subset").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RDI] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "x87 结果尾数篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[7]"));
+    }
+
+    /// 0.59.0 / d40：x87_fpu_subset 解释器期望值核对（真机探针 / FVECT5 口径）。
+    #[test]
+    fn d40_x87_fpu_subset_case_has_expected_interpreter_results() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_subset").unwrap();
+        let t = run_case(&mut b, c, 256);
+        assert!(matches!(t.end, EndReason::Halt));
+        let r = &t.records.last().unwrap().after.regs;
+        assert_eq!(r[RDX], DATA_ADDR, "数据基址");
+        assert_eq!(r[RCX] & 0xFFFF, 0x3220, "状态字：TOP=6、PE|C1");
+        assert_eq!(r[RDI], 0xAAAA_AAAA_AAAA_B000, "2/3 @PC53+inf 尾数");
+        assert_eq!(r[RSI], 0x3FFE, "2/3 @PC53+inf 指数+符号");
+        assert_eq!(r[RAX], 0x9000_0000_0000_0000, "2.25 尾数");
+        assert_eq!(r[RBX], 0x4000, "2.25 指数+符号");
     }
 
     #[test]
