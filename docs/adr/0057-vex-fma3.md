@@ -108,8 +108,22 @@ Unicorn 2.1.4 实测对 VEX FMA 一律 `UC_ERR_INSN_INVALID`（见 ADR 0056 §2�
   ACCEPTANCE 里如实写明。
 - 差分 case 112 个（Unicorn 可执行 110 个），严格档 3990 处 KnownNoise 不变（FMA3 case 被跳过）。
 - **WP3.7 整体仍未达成**：x87、AVX（VEX/YMM）未做；M3 仍 3/8；AC-11 ⚠️。
-- 后续：0.58.0 做 FMA3 剩余（VFMADDSUB/VFMSUBADD）+ 256 位 YMM 形态（需动 `Cpu.xmm` 类型），
-  以及 x87 最小子集（ADR 0056 的顺序）。
+- 后续：0.58.0 已补齐 `VFMADDSUB/VFMSUBADD`（12 个打包形态，ADR 0058），**未做** 256 位 YMM 形态
+  （需动 `Cpu.xmm` 类型）；下一步按 ADR 0056 顺序做 x87 四则子集，AVX 最后。
+
+## 0.58.0 更正（REG-015 / REG-016）
+
+> 本节记录 0.57.0 文档与实现中两处已被真机探针推翻的口径，原文保留作历史记录：
+
+- **NaN 传播顺序（REG-015）**：原文「`dst → vvvv → rm`」不准确。真机按**语义操作数** (a→b→c)
+  取首个 NaN 并 quiet：132 = `dst→rm→vvvv`、213 = `vvvv→dst→rm`、231 = `vvvv→rm→dst`；
+  0.58.0 起 `exec_vex_fma3` 与 FVECT3/FVECT4 参考均按该顺序。
+- **无效运算结果（REG-016）**：原文「`0×inf`、`inf−inf` → QNaN」方向不对。x86 真机（FMA3 与 SSE
+  `fp32_result/fp64_result`）给出 **indefinite 负 QNaN**：f32 `0xffc00000` /
+  f64 `0xfff8000000000000`，不是正 QNaN `0x7fc00000` / `0x7ff8000000000000`。
+- **FVECT3 重生成**：`differential/float_vectors_fma.py` 的 `ref_fma` 同步修正后重生成 4624 行，
+  digest 由 `0xba43a1586b0d6993` 变为 **`0x4d3cee92f25f67c3`**（行数不变，仅无效运算行修正）。
+- **`VFMADDSUB/VFMSUBADD`**：0.57.0 中为显式 Fault + `unsupported_opcodes`，0.58.0 已实现（ADR 0058）。
 
 ## 边界（不变）
 

@@ -1829,22 +1829,19 @@ impl Cpu {
         Exec::Normal
     }
 
-    /// 0.33.0 / 0.34.0 / WP3.7：SSE2 XMM lane 二元运算公共骨架。
-    ///
-    /// `lane_bits=128` 用于 PAND/PANDN/POR 这类整寄存器按位逻辑；
-    /// `lane_bits=16/32/64` 用于加减、相等比较与移位。每个 lane 先被 mask 成
-    /// 独立无符号值，回调结果仍由调用方约束在 lane 内，避免 u128 整体运算
-    /// 把进位/借位/移位溢出从一个 lane 传播到相邻 lane。
-    /// 0.57.0 / WP3.7：VEX 前缀 + FMA3（128 位 XMM 形态）。
+    /// 0.57.0 / 0.58.0 / WP3.7：VEX 前缀 + FMA3（128 位 XMM 形态）。
     ///
     /// 编码（Intel SDM §2.3.5）：
     /// - `C5 [R vvvv L pp]`：2 字节；隐含 0F map，W=0，X/B=1（=0 反转后）。
     /// - `C4 [R X B mmmmm] [W vvvv L pp]`：3 字节；byte1 的 mmmmm 选 map。
     ///
     /// 本子集接受的唯一形态：map=0F38（mmmmm=2）、pp=66（pp=1）、L=0（128 位）、
-    /// W ∈ {0,1}，且 opcode ∈ {0x98..0x9F}（VFMADD/VFMSUB/VFNMSUB/VFNMADD 的 SS/SD/PS/PD）。
-    /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）→ Fault，写 `unsupported_opcodes`
-    /// 里用 `0x0f38xx` 编码（沿用 0F38 的报表编号，避免新编号体系）。
+    /// W ∈ {0,1}，且 opcode ∈ {0x96..0x9F}（高 nibble 9/A/B = 132/213/231）：
+    /// - 低 nibble 6 = `VFMADDSUB`、7 = `VFMSUBADD`（仅打包 PS/PD，0.58.0）；
+    /// - 低 nibble 8..F = `VFMADD/VFMSUB/VFNMADD/VFNMSUB` 的打包（偶）/标量（奇）形态。
+    ///
+    /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）或 L=1（256 位 YMM）→ Fault，
+    /// 写 `unsupported_opcodes` 里用 `0x0f38xx` 编码（沿用 0F38 的报表编号，避免新编号体系）。
     fn exec_vex_fma3(
         &mut self,
         op: u8,
@@ -1899,11 +1896,11 @@ impl Cpu {
                 l as u8
             ));
         }
-        // 0x96/0x97/0xA6/0xA7/0xB6/0xB7 = VFMADDSUB/VFMSUBADD（交替加减），本版不做
-        if matches!(op2 & 0x0f, 0x6 | 0x7) {
-            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
-            return Exec::Fault(format!("VEX.FMA3 {op2:02X}（FMADDSUB/FMSUBADD）未实现"));
-        }
+        // 0.58.0：低 nibble 6/7 = VFMADDSUB / VFMSUBADD（交替加减，始终打包、无标量）；
+        // 8..F 才是「偶打包 / 奇标量」的 VFMADD 等四运算组。
+        let low = op2 & 0x0f;
+        let is_addsub = matches!(low, 0x6 | 0x7);
+        let is_subadd = low == 0x7;
         let (reg, rm) = match self.modrm(c, rex) {
             Some(v) => v,
             None => return Exec::Fault("VEX FMA ModRM 截断".into()),
@@ -1912,8 +1909,8 @@ impl Cpu {
         let dst = reg as usize;
         let src1 = vvvv as usize;
         let is_sd = w; // W=1 → 双精度
-                       // 打包（偶数 opcode）/ 标量（奇数 opcode）
-        let is_scalar = (op2 & 1) == 1;
+                       // 打包/标量：addsub 组（6/7）恒打包；其余组偶数 opcode 打包、奇数标量。
+        let is_scalar = !is_addsub && (op2 & 1) == 1;
         // 第二源（rm）：标量读低 32/64（可来自内存），打包读完整 128 位
         let src2: u128 = if is_scalar {
             match self.read_scalar_fp(mem, &rm, rip_next, if is_sd { 64 } else { 32 }) {
@@ -1956,9 +1953,11 @@ impl Cpu {
             let av = a as u64;
             let bv = b as u64;
             let cv = cval as u64;
-            // NaN 传播顺序（真机实测）：dst → vvvv → rm 的第一个 NaN → quiet
+            // NaN 传播顺序（0.58.0 真机复测，REG-015）：按 FMA 语义操作数 (a→b→c)
+            // 取第一个 NaN 并 quiet —— 132 = dst→rm→vvvv、213 = vvvv→dst→rm、
+            // 231 = vvvv→rm→dst。0.57.0 固定扫 dst→vvvv→rm，双 NaN 冲突时选错。
             let mut picked: Option<u64> = None;
-            for v in [dst_val as u64, src1_val as u64, src2 as u64] {
+            for v in [av, bv, cv] {
                 let nan = if is_sd {
                     (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
                 } else {
@@ -1998,7 +1997,7 @@ impl Cpu {
             let bv = ((b >> sh) & mask) as u64;
             let cv = ((cval >> sh) & mask) as u64;
             let mut picked: Option<u64> = None;
-            for v128 in [dst_val, src1_val, src2] {
+            for v128 in [a, b, cval] {
                 let v = ((v128 >> sh) & mask) as u64;
                 let nan = if is_sd {
                     (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
@@ -2014,12 +2013,23 @@ impl Cpu {
                     break;
                 }
             }
+            // 0.58.0 真机探针：VFMADDSUB 偶 lane 减 / 奇 lane 加；VFMSUBADD 相反。
+            let lane_kind = if is_addsub {
+                let even = (lane & 1) == 0;
+                if even != is_subadd {
+                    FmaKind::Sub
+                } else {
+                    FmaKind::Add
+                }
+            } else {
+                kind
+            };
             let r = if let Some(q) = picked {
                 q
             } else if is_sd {
-                fma_apply64(kind, av, bv, cv)
+                fma_apply64(lane_kind, av, bv, cv)
             } else {
-                fma_apply32(kind, av as u32, bv as u32, cv as u32) as u64
+                fma_apply32(lane_kind, av as u32, bv as u32, cv as u32) as u64
             };
             out |= ((r as u128) & mask) << sh;
         }
@@ -2027,6 +2037,12 @@ impl Cpu {
         Exec::Normal
     }
 
+    /// 0.33.0 / 0.34.0 / WP3.7：SSE2 XMM lane 二元运算公共骨架。
+    ///
+    /// `lane_bits=128` 用于 PAND/PANDN/POR 这类整寄存器按位逻辑；
+    /// `lane_bits=16/32/64` 用于加减、相等比较与移位。每个 lane 先被 mask 成
+    /// 独立无符号值，回调结果仍由调用方约束在 lane 内，避免 u128 整体运算
+    /// 把进位/借位/移位溢出从一个 lane 传播到相邻 lane。
     fn exec_xmm_lane_op<F>(
         &mut self,
         c: &mut Code<'_>,
@@ -4552,8 +4568,9 @@ fn alu_apply(alu: u8, a: u64, b: u64, w: u8, flags: &mut u64) -> u64 {
 //   （i128 不够：106+100=206 位）；diff > 100 时小项完全落在结果最低位以下，
 //   只以 sticky 位（1）参与。
 // - 舍入：RNE（round to nearest, ties to even），溢出 → ±inf，下溢 → 次正规或 0。
-// - NaN 传播：沿用 0.49.0 的 SSE 口径（源1 优先、quiet 化），三源按真机实测
-//   顺序 dst → vvvv → rm（实测 A=Q1 B=SNaN2 → Q1、SNaN1 赢 QNaN2）。
+// - NaN 传播：沿用 0.49.0 的 SSE 口径（源1 优先、quiet 化），但 0.58.0（REG-015）
+//   真机复测确认顺序按语义操作数 (a→b→c)：132 = dst→rm→vvvv、213 = vvvv→dst→rm、
+//   231 = vvvv→rm→dst；0.57.0 固定扫 dst→vvvv→rm 在多 NaN 冲突时选错（ADR 0058）。
 
 /// FMA3 运算类型（opcode 0x98..0x9F，经 gcc 汇编器与 SDM 确认）：
 ///   98=VFMADD (W0:PS/SS?) → 由 W 位选 32/64；9A=VFMSUB；9C=VFNMADD；9E=VFNMSUB
@@ -4750,13 +4767,13 @@ fn fma_f64_finite(a: u64, b: u64, c: u64) -> u64 {
     let psign = sa ^ sb;
     let mk = |neg: bool| if neg { 1u64 << 63 } else { 0 };
     let inf = |neg: bool| mk(neg) | (MAXEXP << MB);
-    // 0 × inf → invalid → QNaN
+    // 0 × inf → invalid → x86 indefinite（负 QNaN，0.58.0 REG-016）
     if (az && bi) || (ai && bz) {
-        return 0x7ff8_0000_0000_0000;
+        return 0xfff8_0000_0000_0000;
     }
     if ai || bi {
         if ci && sc != psign {
-            return 0x7ff8_0000_0000_0000; // inf - inf
+            return 0xfff8_0000_0000_0000; // inf - inf
         }
         return inf(psign);
     }
@@ -4837,11 +4854,11 @@ fn fma_f32_finite(a: u32, b: u32, c: u32) -> u32 {
     let mk = |neg: bool| if neg { 1u32 << 31 } else { 0 };
     let inf = |neg: bool| mk(neg) | ((MAXEXP as u32) << MB);
     if (az && bi) || (ai && bz) {
-        return 0x7fc0_0000;
+        return 0xffc0_0000;
     }
     if ai || bi {
         if ci && sc != psign {
-            return 0x7fc0_0000;
+            return 0xffc0_0000;
         }
         return inf(psign);
     }

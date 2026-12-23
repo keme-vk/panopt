@@ -42,18 +42,20 @@ XMM_REGS = [UC_X86_REG_XMM0 + i for i in range(16)]
 SCHEMA = "PFBT1"
 BACKEND = "unicorn-x86_64"
 
-# 0.57.0：Unicorn 2.1.4 对 VEX FMA3（0F38 map 的 VFMADD/VFMSUB/VFNMSUB/VFNMADD）
-# 一律报 UC_ERR_INSN_INVALID（实测：vfmadd132ps/ss/pd/sd 全部 INSN_INVALID）。
-# 这不是编码错误，是**真后端能力缺失**：Unicorn 的 x86 译码器不认 VEX.FMA。
-# 本桥把这 2 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
-# FMA3 的正确性由 FVECT3 期望值表（Python fractions 独立复算 + libm 交叉验证）
-# 与 Rust 逐位测试保证（ADR 0056 / 0057 已登记「FMA3 无 Unicorn 真后端」）。
+# 0.57.0 / 0.58.0：Unicorn 2.1.4 对 VEX FMA3（0F38 map 的 VFMADD/VFMSUB/VFNMSUB/VFNMADD
+# 与 VFMADDSUB/VFMSUBADD）一律报 UC_ERR_INSN_INVALID（实测：vfmadd132ps/ss/pd/sd 与
+# vfmaddsub/fmsubadd 全部 INSN_INVALID）。这不是编码错误，是**真后端能力缺失**：
+# Unicorn 的 x86 译码器不认 VEX.FMA。
+# 本桥把这 3 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
+# FMA3 的正确性由 FVECT3/FVECT4 期望值表（Python independent 复算 + libm / 真机探针
+# 交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 已登记「FMA3 无 Unicorn 真后端」）。
 # 跳过清单是白名单：只允许这里列出的 case 名被跳过，其它 case 缺失会由
 # `cpu-diff --foreign` 的 cases 计数断言（110）暴露出来。
 UNICORN_UNSUPPORTED_CASES = frozenset(
     {
         "vex_fma3_scalar",
         "vex_fma3_packed",
+        "vex_fma3_addsub",
     }
 )
 REGS = [

@@ -18,9 +18,11 @@
 语义口径（0.57.0 真机/汇编器确认，见 ADR 0057）：
 - 132：dst ← dst × rm + vvvv；213：dst ← vvvv × dst + rm；231：dst ← vvvv × rm + dst；
   其中「大操作数顺序」是 (a, b, c) 满足 a×b + c（VFNMADD = -(a×b)+c；VFNMSUB = -(a×b)-c）。
-- NaN 传播：按真机实测顺序 dst → vvvv → rm 取第一个 NaN 并 quiet 化。
-- 但本表的行只按「可交换的 (a,b,c)」给出位模式，Python 端不做「谁是 dst」的顺序；
-  那条由 Rust 测试另行覆盖。
+- NaN 传播（0.58.0 REG-015 修正）：按语义操作数 (a,b,c) 顺序取第一个 NaN 并 quiet 化
+  （132 = dst→rm→vvvv、213 = vvvv→dst→rm、231 = vvvv→rm→dst）；Rust 端先把
+  (dst,rm,vvvv) 映射进 (a,b,c) 再调用本脚本的 ref_fma，本表行也按 (a,b,c) 给出位模式。
+- 0.58.0 REG-016 修正：0×inf、inf−inf 等无效运算返回 x86 indefinite（负 QNaN：
+  f32 0xffc00000 / f64 0xfff8000000000000），不再返回正 QNaN。
 
 用法：
   python3 differential/float_vectors_fma.py --gen differential/float_vectors_fma.json
@@ -40,7 +42,7 @@ from fractions import Fraction
 from pathlib import Path
 
 SCHEMA = "PANOPT-FVECT3"
-VERSION = "0.57.0"
+VERSION = "0.58.0"
 
 # 边界输入（覆盖 ±0 / ±1 / 2 / 3 / 0.5 / ±inf / QNaN / SNaN / 极值 / 次正规）
 F32 = {
@@ -186,12 +188,13 @@ def ref_fma(abits: int, bbits: int, cbits: int, ebits: int, mbits: int) -> int:
     cz = _is_zero(ec, mc)
     ci = _is_inf(ec, ebits)
     psign = sa ^ sb
-    # 0 × inf → invalid
+    # 0 × inf / inf - inf → invalid → x86 indefinite（负 QNaN，0.58.0 REG-016 修正）
+    neg_indef = (1 << (ebits + mbits)) | (maxexp << mbits) | qbit
     if (az and bi) or (ai and bz):
-        return (maxexp << mbits) | qbit
+        return neg_indef
     if ai or bi:
         if ci and sc != psign:
-            return (maxexp << mbits) | qbit  # inf - inf
+            return neg_indef  # inf - inf
         return (psign << (ebits + mbits)) | (maxexp << mbits)
     if ci:
         return (sc << (ebits + mbits)) | (maxexp << mbits)

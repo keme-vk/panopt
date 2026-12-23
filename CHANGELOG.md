@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.57.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.58.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -38,12 +38,73 @@
 > （case 77→81、严格档 2042 处全归档、12 条篡改断言）；0.39.0 补齐 SSE2 洗牌
 > `PSHUFD`/`SHUFPS`/`PSHUFB` 与 `PMULUDQ`（case 81→85、严格档 2234 处全归档、
 > 13 条篡改断言）；0.41.0 补齐 SSE2 16 位洗牌 `PSHUFLW`/`PSHUFHW`（`F2/F3 0F 70`，按前缀分派，
-> case 85→87、严格档差异全归档、14 条篡改断言；`0F 70` 无前缀是 MMX `PSHUFW`，显式 Fault 不静默当 PSHUFD；0.42.0 补齐 SSE2 字节/字 8 个 opcode（`PADDB`/`PSUBB`/`PCMPEQB/W`/`PCMPGTB/W/D`/`PMULHUW`，case 87→89、严格档 2426 处全归档、15 条篡改断言）；0.43.0 补齐 SSE2 跨 lane 归约 `PMADDWD`/`PSADBW` 与平均 `PAVGB`/`PAVGW`（新增 `exec_xmm_reduce_op` 骨架，case 89→91、严格档 2522 处全归档、16 条篡改断言，见 ADR 0042）；0.44.0 **SSE2 XMM↔GPR / 字节移位 / SHUFPD 整数表清表**（case 91→94、严格档 2646 处全归档、17 条篡改断言，见 ADR 0043）；0.45.0 **确定性 / fail-closed / fuel 审计**（三项零缺陷、补 2 条锚点断言，见 ADR 0044）；0.46.0 **常驻批级接口候选 ADR**（零代码改动、批级契约草案 + 六条准入门槛、不接入默认路径，见 ADR 0045）；0.47.0 **CLI 安全与质量收口**（修复 REG-012：`release`/`audit` 的 JSON 子集解析器递归无深度上限，深层 `[[[…]]]` 触发栈溢出 SIGABRT；两解析器加 `MAX_JSON_DEPTH=64`、超限 fail-closed 返回 Err；顺带修错误信息双前缀与 usage case 数，见 ADR 0046）。0.48.0 **SSE 标量浮点**（F3/F2 的 MOVSS/MOVSD + ADD/SUB/MUL/DIV/SQRT 共 12 opcode 形态；TestFloat 3e 权威期望值表 2016 条 `PANOPT-FVECT1`；case 94→96、严格档 2646→2802 全 KnownNoise，见 ADR 0047 / 0048）；0.49.0 **SSE 打包浮点 + REG-013 修复**（无前缀 PS / 66 前缀 PD 的 ADD/SUB/MUL/DIV/SQRT 共 10 opcode 形态，四路 mandatory-prefix 分派；2016 条期望值表逐条驱动标量与打包两端；修复并登记 REG-013：0.48.0 标量 SQRT 误用目的旧值、未按单源语义取源；显式 NaN 收口（源1优先/SNaN quiet/indefinite）；case 96→98、严格档 2802→2958 全 KnownNoise、d31 + CI 第 19 条，见 ADR 0049）；0.50.0 补齐 SSE 浮点位逻辑（`AND/ANDN/OR/XOR` PS/PD）与极值（`MIN/MAX` PS/PD/SS/SD）共 16 个 opcode 形态，新增 `PANOPT-FVECT2` 期望值表 1024 条（Python SDM 规则 + 真机 SSE 探针 1024/1024 交叉验证，FVECT1 不动），case 98→100、严格档 2958→3162 全 KnownNoise、d32 + CI 第 20 条（F2/F3 前缀 #UD 显式 Fault、NaN/±0 返回源2 原样不 quiet），见 ADR 0050。0.53.0 **SSE 标量↔GPR 整数转换 + REG-014 修复**（`F3/F2 0F 2A/2C/2D` 的 CVTSI2SS/SD、CVTTSS2SI/SD2SI、CVTSS2SI/SD2SI 共 6 个 opcode 形态，含 REX.W 64 位；无 F3/F2 为 MMX 形态显式 Fault；修复并登记 REG-014：0.52.0 的 `cvt_*_to_i32` 在 `abs(x) ∈ [0.5,1.0)` 误判为 0；FVECT2 3341→10315 行 digest `0xe4e352533d0f6b7f`；case 106、严格档 3758 全 KnownNoise、d35 两条 + CI 第 23 条，见 ADR 0053）。0.54.0 **SSE 浮点加载/存储**（`0F 10/11` 四路 MOVUPS/MOVUPD/MOVSS/MOVSD + `0F 28/29` MOVAPS/MOVAPD，F2/F3 优先于 66、F2/F3 同现最后一个生效，`0F 28/29` 带 F2/F3 → #UD 显式 Fault；MOVSS/MOVSD mem load 高位清零、reg-reg 高保留、store 只写 4/8 字节不越界；首版无前缀 0F 10 不再是 Fault；判别式 641 测试、case 108、严格档 3862 全 KnownNoise、d36 两条 + CI 第 24 条，见 ADR 0054）。0.55.0 **SSE 浮点搬移/解包/重复**（`0F 12/13/14/15/16/17`：MOVLPS/MOVLPD/MOVHLPS/MOVDDUP/MOVSLDUP、MOVHPS/MOVHPD/MOVLHPS/MOVSHDUP、0F 13/17 仅 mem 8 字节 store、UNPCKL/H PS/PD；前缀矩阵 F2/F3 优先于 66、66+reg 0F 12/16 → #UD、F2 0F 16 → #UD；DUP 家族单源；`F3 0F 12/16` mem 需 16 字节对齐（`pending_exception=#GP`）；658 测试、case 110、严格档 3990 全 KnownNoise、d37 两条 + CI 第 25 条，见 ADR 0055）。**0.56.0 审计 + 阶段决策 + 覆盖率重跑**（无新指令；确定性/fail-closed/fuel 三项审计零缺陷，补 2 条锚点断言、全量 658→**660** 测试；覆盖率重跑 **90.92% 区域 / 92.77% 函数 / 90.87% 行**、`panopt-core` 100%；新增 ADR 0056 评估 x87/AVX/FMA 并给出建议顺序，不改行为、case 110 不变，见 ADR 0056）。**0.57.0 VEX FMA3（128 位 XMM 形态）**（`C4` 3 字节 VEX 前缀：map=0F38、pp=66、L=0；VFMADD/VFMSUB/VFNMSUB/VFNMADD 的 132/213/231 × SS/SD/PS/PD 共 48 形态；纯整数单舍入内核（U256 + 顶 54 位窗口 + RNE，不走宿主 `mul_add`），对 glibc `fma`/`fmaf` 30 万随机 + 边界双精度/单精度 0 不符；NaN 传播 `dst → vvvv → rm` 首个 quiet；标量保留高 96/64 位；`PANOPT-FVECT3` 期望值表 4624 行 digest `0xba43a1586b0d6993`（Python `fractions` 独立复算 + libm 交叉验证），`float_vectors_fma` 2 条逐行驱动 4624/4624 匹配；`opcode_coverage` 181→**193**、differential case 110→**112**（`vex_fma3_scalar`/`vex_fma3_packed`）+ d38 三条；**Unicorn 2.1.4 不支持 VEX FMA3**（`UC_ERR_INSN_INVALID`），桥显式跳过这 2 个 case（stderr `skipped 2 unicorn-unsupported`），真后端差分仍 110/110 语义档相等、严格档 3990 处全 KnownNoise；全量 660→**677**；12 条 golden 零漂移；发布点 0.57.0，见 ADR 0057）。
+> case 85→87、严格档差异全归档、14 条篡改断言；`0F 70` 无前缀是 MMX `PSHUFW`，显式 Fault 不静默当 PSHUFD；0.42.0 补齐 SSE2 字节/字 8 个 opcode（`PADDB`/`PSUBB`/`PCMPEQB/W`/`PCMPGTB/W/D`/`PMULHUW`，case 87→89、严格档 2426 处全归档、15 条篡改断言）；0.43.0 补齐 SSE2 跨 lane 归约 `PMADDWD`/`PSADBW` 与平均 `PAVGB`/`PAVGW`（新增 `exec_xmm_reduce_op` 骨架，case 89→91、严格档 2522 处全归档、16 条篡改断言，见 ADR 0042）；0.44.0 **SSE2 XMM↔GPR / 字节移位 / SHUFPD 整数表清表**（case 91→94、严格档 2646 处全归档、17 条篡改断言，见 ADR 0043）；0.45.0 **确定性 / fail-closed / fuel 审计**（三项零缺陷、补 2 条锚点断言，见 ADR 0044）；0.46.0 **常驻批级接口候选 ADR**（零代码改动、批级契约草案 + 六条准入门槛、不接入默认路径，见 ADR 0045）；0.47.0 **CLI 安全与质量收口**（修复 REG-012：`release`/`audit` 的 JSON 子集解析器递归无深度上限，深层 `[[[…]]]` 触发栈溢出 SIGABRT；两解析器加 `MAX_JSON_DEPTH=64`、超限 fail-closed 返回 Err；顺带修错误信息双前缀与 usage case 数，见 ADR 0046）。0.48.0 **SSE 标量浮点**（F3/F2 的 MOVSS/MOVSD + ADD/SUB/MUL/DIV/SQRT 共 12 opcode 形态；TestFloat 3e 权威期望值表 2016 条 `PANOPT-FVECT1`；case 94→96、严格档 2646→2802 全 KnownNoise，见 ADR 0047 / 0048）；0.49.0 **SSE 打包浮点 + REG-013 修复**（无前缀 PS / 66 前缀 PD 的 ADD/SUB/MUL/DIV/SQRT 共 10 opcode 形态，四路 mandatory-prefix 分派；2016 条期望值表逐条驱动标量与打包两端；修复并登记 REG-013：0.48.0 标量 SQRT 误用目的旧值、未按单源语义取源；显式 NaN 收口（源1优先/SNaN quiet/indefinite）；case 96→98、严格档 2802→2958 全 KnownNoise、d31 + CI 第 19 条，见 ADR 0049）；0.50.0 补齐 SSE 浮点位逻辑（`AND/ANDN/OR/XOR` PS/PD）与极值（`MIN/MAX` PS/PD/SS/SD）共 16 个 opcode 形态，新增 `PANOPT-FVECT2` 期望值表 1024 条（Python SDM 规则 + 真机 SSE 探针 1024/1024 交叉验证，FVECT1 不动），case 98→100、严格档 2958→3162 全 KnownNoise、d32 + CI 第 20 条（F2/F3 前缀 #UD 显式 Fault、NaN/±0 返回源2 原样不 quiet），见 ADR 0050。0.53.0 **SSE 标量↔GPR 整数转换 + REG-014 修复**（`F3/F2 0F 2A/2C/2D` 的 CVTSI2SS/SD、CVTTSS2SI/SD2SI、CVTSS2SI/SD2SI 共 6 个 opcode 形态，含 REX.W 64 位；无 F3/F2 为 MMX 形态显式 Fault；修复并登记 REG-014：0.52.0 的 `cvt_*_to_i32` 在 `abs(x) ∈ [0.5,1.0)` 误判为 0；FVECT2 3341→10315 行 digest `0xe4e352533d0f6b7f`；case 106、严格档 3758 全 KnownNoise、d35 两条 + CI 第 23 条，见 ADR 0053）。0.54.0 **SSE 浮点加载/存储**（`0F 10/11` 四路 MOVUPS/MOVUPD/MOVSS/MOVSD + `0F 28/29` MOVAPS/MOVAPD，F2/F3 优先于 66、F2/F3 同现最后一个生效，`0F 28/29` 带 F2/F3 → #UD 显式 Fault；MOVSS/MOVSD mem load 高位清零、reg-reg 高保留、store 只写 4/8 字节不越界；首版无前缀 0F 10 不再是 Fault；判别式 641 测试、case 108、严格档 3862 全 KnownNoise、d36 两条 + CI 第 24 条，见 ADR 0054）。0.55.0 **SSE 浮点搬移/解包/重复**（`0F 12/13/14/15/16/17`：MOVLPS/MOVLPD/MOVHLPS/MOVDDUP/MOVSLDUP、MOVHPS/MOVHPD/MOVLHPS/MOVSHDUP、0F 13/17 仅 mem 8 字节 store、UNPCKL/H PS/PD；前缀矩阵 F2/F3 优先于 66、66+reg 0F 12/16 → #UD、F2 0F 16 → #UD；DUP 家族单源；`F3 0F 12/16` mem 需 16 字节对齐（`pending_exception=#GP`）；658 测试、case 110、严格档 3990 全 KnownNoise、d37 两条 + CI 第 25 条，见 ADR 0055）。**0.56.0 审计 + 阶段决策 + 覆盖率重跑**（无新指令；确定性/fail-closed/fuel 三项审计零缺陷，补 2 条锚点断言、全量 658→**660** 测试；覆盖率重跑 **90.92% 区域 / 92.77% 函数 / 90.87% 行**、`panopt-core` 100%；新增 ADR 0056 评估 x87/AVX/FMA 并给出建议顺序，不改行为、case 110 不变，见 ADR 0056）。**0.57.0 VEX FMA3（128 位 XMM 形态）**（`C4` 3 字节 VEX 前缀：map=0F38、pp=66、L=0；VFMADD/VFMSUB/VFNMSUB/VFNMADD 的 132/213/231 × SS/SD/PS/PD 共 48 形态；纯整数单舍入内核（U256 + 顶 54 位窗口 + RNE，不走宿主 `mul_add`），对 glibc `fma`/`fmaf` 30 万随机 + 边界双精度/单精度 0 不符；NaN 传播 `dst → vvvv → rm` 首个 quiet；标量保留高 96/64 位；`PANOPT-FVECT3` 期望值表 4624 行 digest `0xba43a1586b0d6993`（Python `fractions` 独立复算 + libm 交叉验证），`float_vectors_fma` 2 条逐行驱动 4624/4624 匹配；`opcode_coverage` 181→**193**、differential case 110→**112**（`vex_fma3_scalar`/`vex_fma3_packed`）+ d38 三条；**Unicorn 2.1.4 不支持 VEX FMA3**（`UC_ERR_INSN_INVALID`），桥显式跳过这 2 个 case（stderr `skipped 2 unicorn-unsupported`），真后端差分仍 110/110 语义档相等、严格档 3990 处全 KnownNoise；全量 660→**677**；12 条 golden 零漂移；发布点 0.57.0，见 ADR 0057）。 **0.58.0 VEX FMA3 addsub（VFMADDSUB/VFMSUBADD）+ REG-015/REG-016 修复**（`C4` 3 字节 VEX map=0F38/pp=66/L=0 的 `VFMADDSUB/VFMSUBADD` × 132/213/231 × PS/PD 共 12 形态，addsub 仅打包；VFMADDSUB 偶 lane 减 / 奇 lane 加、VFMSUBADD 偶加奇减；修复 REG-015：NaN 按语义操作数 a→b→c（132 dst→rm→vvvv、213 vvvv→dst→rm、231 vvvv→rm→dst）；修复 REG-016：`0×inf`/`inf−inf` → x86 负 indefinite `0xffc00000`/`0xfff8000000000000`（不再正 QNaN），FVECT3 重生成 digest `0x4d3cee92f25f67c3`；新增 `PANOPT-FVECT4` 5202 行 digest `0x6ecd99640ce1d493` + `float_vectors_fma_addsub` 5202/5202；`opcode_coverage` 193→**198**、case 112→**113**（`vex_fma3_addsub`）+ d39 三条；Unicorn 不支持 FMA3 → 桥跳过 3 个 case，真后端差分仍 110/110、严格档 3990 全 KnownNoise；全量 677→**687**；发布点 0.58.0，见 ADR 0058）。
 
 > 真桩 46 / 35 不变。
 > C ABI / `PanoptResult` / 事件 schema 布局零变化，ABI 不跟随 crate 版本递增
-> （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0057）。
+> （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0057 / 0058）。
 
+
+## [0.58.0] · 2026-12-23 · VEX FMA3 addsub（VFMADDSUB/VFMSUBADD）+ REG-015/REG-016 修复
+
+### 1. 指令
+
+- **`VFMADDSUB` / `VFMSUBADD`（128 位 XMM 打包 PS/PD）**：3 字节 VEX `C4`（map=0F38、pp=66、L=0）；
+  opcode 低 nibble `6` = `VFMADDSUB`、`7` = `VFMSUBADD`，高 nibble `9/A/B` = 132/213/231 →
+  `0x96/0x97`、`0xA6/0xA7`、`0xB6/0xB7`；W=0→PS（4×f32）、W=1→PD（2×f64）共 **12 形态**（addsub 仅打包）。
+- **语义**：132 `dst×rm ± vvvv`；213 `vvvv×dst ± rm`；231 `vvvv×rm ± dst`。
+  `VFMADDSUB` **偶 lane 减（a×b−c）、奇 lane 加（a×b+c）**；`VFMSUBADD` **偶 lane 加、奇 lane 减**；
+  lane 独立、写满 128 位。不再列入 `unsupported_opcodes`；`L=1`、其它 map/pp、`C5` 仍显式 Fault。
+- **修复 REG-015（NaN 传播顺序）**：按语义操作数 (a→b→c) 取首个 NaN 并 quiet（保留 payload）——
+  132 = `dst→rm→vvvv`、213 = `vvvv→dst→rm`、231 = `vvvv→rm→dst`；0.57.0 固定 `dst→vvvv→rm`
+  在多 NaN 冲突时选错。标量与打包同修、打包逐 lane。
+- **修复 REG-016（无效运算结果）**：`0×inf`、`inf−inf` 等无效运算返回 x86 indefinite（**负 QNaN**）：
+  f32 `0xffc00000`、f64 `0xfff8000000000000`；0.57.0 内核与 Python 参考同错给正 QNaN
+  `0x7fc00000`/`0x7ff8000000000000`。逐 lane 独立（如打包 lane0/2 无效而 lane1/3 正常 = 5.0）。
+
+### 2. 期望值表与真机探针
+
+- **`PANOPT-FVECT4`**（`differential/float_vectors_fma_addsub.py` / `.json`，5202 行，digest `0x6ecd99640ce1d493`）：
+  6 个 FVECT4 op（`{f64,f32}_{fmaddsub,fmsubadd}{132,213,231}`）× 17×17×4 边界三元组按 2/4 lane 打包 →
+  f64 578 行/op + f32 289 行/op（6×578 + 6×289 = 5202）；字段 `op|a|b|c|expect`（a=xmm0/dst、b=xmm1/rm、c=xmm2/vvvv，128 位小端 lane）。
+  Python 独立复算（复用 FVECT3 `fractions` 单舍入 `ref_fma`，NaN 按 a→b→c、符号按奇偶 lane 翻转）+ libm 逐 lane
+  交叉验证（rows checked 2770 / bad 0 / skipped 2432，跳过 NaN 输入/结果行）；`--verify` 自检锚点
+  （f32 1×1±1→[0,2,0,2]、f64 132 1×1±1→[2,0]、f64 213 d=1/r=100/v=10→[-90,110]、f64 231→[1001,999]）。
+- **真机 C 探针**（gcc 13.3.0 `-mavx2 -mfma`，2026-12-23）：对 FVECT4 5202 行全量执行 **5202/5202 bad 0**
+  （初版 272 行不符即 REG-016 暴露点）；另探针确认 132/213/231 addsub 结果、偶/奇 lane 规律、PD 形态、
+  NaN 优先级与 `0×inf` 负 indefinite。
+- **FVECT3 重生成**：`differential/float_vectors_fma.py` 修 `ref_fma` 的无效运算为 `neg_indef`，
+  4624 行不变、digest `0xba43a1586b0d6993` → `0x4d3cee92f25f67c3`；`--host-probe` 2576 非 NaN 行 0 不符。
+
+### 3. 测试与差分
+
+- `opcode_coverage` 193→**198**（+5）：`vex_fma3_addsub_132_lane_pattern`、`vex_fma3_addsub_orders_213_231`、
+  `vex_fma3_addsub_memory_operand_rm`、`reg_015_fma3_nan_priority_follows_operand_order`、
+  `reg_016_fma3_invalid_operations_yield_x86_indefinite`；`vex_fma3_rejects_unsupported_vex_forms`
+  的 `0x96` 拒绝改测 `L=1` 形态（仍 Fault + 入 `unsupported_opcodes`）；旧 NaN 顺序注释更新。
+- `float_vectors_fma_addsub.rs`（新测试文件，2 条）：`float_vectors_fma_addsub_schema_and_digest`
+  （schema/version/5202 行/各 op 行数/digest）+ `fma3_addsub_matches_fvect4_table`（5202/5202 逐行驱动）。
+- `float_vectors_fma.rs`：version 断言改 `"0.58.0"`；schema/digest 新增 REG-016 断言——表内含
+  `ffc00000` / `fff8000000000000` 且不再含 f32 `7fc00000` / f64 `7ff8000000000000`。
+- `differential.rs`：case 112→**113**（`vex_fma3_addsub`，数据 `SSE_FP_FMA_ADDSUB` = A[1,2,3,4]/B[100,200,300,400]/C[10,20,30,40]，
+  132 addsub → 90/420/870/1640、subadd → 110/380/930/1560；213 addsub lane0 → −90（r8d 再 `mov edx,r8d` 入语义档前 8 寄存器）；
+  231 addsub/subadd lane0 → 999/1001）；d39 三条（RAX 篡改、213 RDX 篡改、期望值核对）。
+- **Unicorn 2.1.4 不支持 VEX FMA3**：桥 `UNICORN_UNSUPPORTED_CASES` 加入 `vex_fma3_addsub`（3 个白名单），
+  stderr `skipped 3 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub`；
+  真后端差分仍 **110/110** 语义档 `diffs:0 equal:true`、严格档 **3990** 处全 KnownNoise `needs_review:0 accepted:true`；
+  CI Gate 3h 同步 `! grep -q '^CASE vex_fma3_'` + `skipped 3 …` 断言。
+- 全量 **687**（677→687，debug/release 0 failed）。
+
+### 4. 版本与发布
+
+- 版本三处一致 **0.58.0**；`panopt version` → `panopt 0.58.0 · PANOPT/百眼`；
+  `release --verify` → `ok:true`、`golden_digest=0x34c07b816b4d3943`（12 条 golden 零漂移）。
+- `panopt cpu-diff --emit-cases` 112→**113**（usage 文案同步）。
+
+### 5. 边界（不变）
+
+- WP3.7 整体仍未达成（x87 / AVX 未做）；M3 仍 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；
+  无 MXCSR 建模（固定 RNE）；无异常向量建模；**FMA3 无 Unicorn 真后端**（FVECT3/FVECT4 独立期望值源）。
 
 ## [0.57.0] · 2026-12-23 · VEX FMA3（128 位 XMM 形态）+ FVECT3 期望值表
 
@@ -97,6 +158,11 @@
 
 - WP3.7 整体仍未达成（x87 / AVX 未做）；M3 仍 3/8；AC-11 ⚠️；Unicorn 离线桥；零外部 crate；
   无 MXCSR 建模（固定 RNE）；无异常向量建模；FMA3 **无 Unicorn 真后端**（FVECT3 独立期望值源）。
+
+> **0.58.0 更正（REG-015 / REG-016）**：本节「NaN `dst→vvvv→rm`」与「`0×inf`/`inf−inf` → QNaN」已被真机复测推翻——
+> 实际 NaN 按语义操作数 (a→b→c)（132 dst→rm→vvvv、213 vvvv→dst→rm、231 vvvv→rm→dst）；无效运算为 x86 负 indefinite
+> （f32 `0xffc00000` / f64 `0xfff8000000000000`）。FVECT3 已重生成，digest 由 `0xba43a1586b0d6993` 变为 `0x4d3cee92f25f67c3`；
+> `VFMADDSUB/VFMSUBADD` 已于 0.58.0 落地（ADR 0058）。
 
 ## [0.56.0] · 2026-12-22 · 审计 + 阶段决策 + 覆盖率重跑（无新指令）
 

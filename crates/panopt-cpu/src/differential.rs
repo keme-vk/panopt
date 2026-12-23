@@ -438,6 +438,25 @@ const SSE_FP_FMA_PACKED: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// 0.58.0 / WP3.7：FMA3 addsub 差分数据（128 字节）。
+/// 0x00 PS dst A=[1,2,3,4]；0x10 PS rm B=[100,200,300,400]；0x20 PS vvvv C=[10,20,30,40]。
+/// 132：A×B ± C → VFMADDSUB 偶减奇加 [90,420,870,1640]，VFMSUBADD [110,380,930,1560]；
+/// 213：C×A ± B → 偶减奇加 [-90,240,-210,560]；231：C×B ± A → [999,4002,8997,16004] 等。
+const SSE_FP_FMA_ADDSUB: &[u8] = &[
+    // 0x00 A32 = 1, 2, 3, 4
+    0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x40,
+    // 0x10 B32 = 100, 200, 300, 400
+    0x00, 0x00, 0xC8, 0x42, 0x00, 0x00, 0x48, 0x43, 0x00, 0x00, 0x96, 0x43, 0x00, 0x00, 0xC8, 0x43,
+    // 0x20 C32 = 10, 20, 30, 40
+    0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0xA0, 0x41, 0x00, 0x00, 0xF0, 0x41, 0x00, 0x00, 0x20, 0x42,
+    // 0x30..0x80 零填充
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// 0.49.0 / WP3.7：SSE 打包浮点差分数据（A32/B32/A64/B64 各 16 字节）。
 /// f32：A=[1,2,3,4] B=[2,2,1,2]；f64：A=[1,2] B=[3,4]。
 const SSE_PACKED_FP: &[u8] = &[
@@ -1815,6 +1834,48 @@ static CASES: &[ProgramCase] = &[
             0xF4,
         ],
         SSE_FP_FMA_PACKED,
+        NO_REGS,
+    ),
+    // 0.58.0 / WP3.7：VEX FMA3 addsub（VFMADDSUB / VFMSUBADD，128 位 XMM）
+    // 同样 Unicorn 不支持（其白名单跳过）；结果由 FVECT4 5202 行 + 真机探针保证。
+    case(
+        "vex_fma3_addsub",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            // --- 132 PS VFMADDSUB：A*B ± C，偶减奇加 → [90,420,870,1640]
+            0xF3, 0x0F, 0x6F, 0x02, // movdqu xmm0,[rdx]      ← A（dst）
+            0xF3, 0x0F, 0x6F, 0x4A, 0x10, // movdqu xmm1,[rdx+0x10] ← B（rm）
+            0xF3, 0x0F, 0x6F, 0x52, 0x20, // movdqu xmm2,[rdx+0x20] ← C（vvvv）
+            0xC4, 0xE2, 0x69, 0x96, 0xC1, // vfmaddsub132ps xmm0,xmm2,xmm1
+            0x66, 0x0F, 0x7E, 0xC0, // movd eax,xmm0 ← 42b40000 (90.0)
+            0x66, 0x0F, 0x73, 0xD8, 0x04, // psrldq xmm0,4
+            0x66, 0x0F, 0x7E, 0xC1, // movd ecx,xmm0 ← 43d20000 (420.0)
+            0x66, 0x0F, 0x73, 0xD8, 0x04, 0x66, 0x0F, 0x7E,
+            0xC6, // movd esi,xmm0 ← 44598000 (870.0)
+            0x66, 0x0F, 0x73, 0xD8, 0x04, 0x66, 0x0F, 0x7E,
+            0xC7, // movd edi,xmm0 ← 44cd0000 (1640.0)
+            // --- 132 PS VFMSUBADD：偶加奇减 → [110,380,930,1560]
+            0xF3, 0x0F, 0x6F, 0x02, 0xF3, 0x0F, 0x6F, 0x4A, 0x10, 0xF3, 0x0F, 0x6F, 0x52, 0x20,
+            0xC4, 0xE2, 0x69, 0x97, 0xC1, // vfmsubadd132ps
+            0x66, 0x0F, 0x7E, 0xC3, // movd ebx,xmm0 ← 42dc0000 (110.0)
+            0x66, 0x0F, 0x73, 0xD8, 0x04, 0x66, 0x0F, 0x7E,
+            0xC5, // movd ebp,xmm0 ← 43be0000 (380.0)
+            // --- 213 PS VFMADDSUB：C*A ± B → [-90,240,-210,560]，lane0 → r8d
+            0xF3, 0x0F, 0x6F, 0x02, 0xF3, 0x0F, 0x6F, 0x4A, 0x10, 0xF3, 0x0F, 0x6F, 0x52, 0x20,
+            0xC4, 0xE2, 0x69, 0xA6, 0xC1, // vfmaddsub213ps
+            0x66, 0x41, 0x0F, 0x7E, 0xC0, // movd r8d,xmm0 ← c2b40000 (-90.0)
+            // --- 231 PS VFMADDSUB：C*B ± A → [999,4002,8997,16004]，lane0 → r9d
+            0xF3, 0x0F, 0x6F, 0x02, 0xF3, 0x0F, 0x6F, 0x4A, 0x10, 0xF3, 0x0F, 0x6F, 0x52, 0x20,
+            0xC4, 0xE2, 0x69, 0xB6, 0xC1, // vfmaddsub231ps
+            0x66, 0x41, 0x0F, 0x7E, 0xC1, // movd r9d,xmm0（ModRM C1：rm=1, B=1 → r9）
+            // --- 231 PS VFMSUBADD：lane0 1001.0 → r10d
+            0xF3, 0x0F, 0x6F, 0x02, 0xF3, 0x0F, 0x6F, 0x4A, 0x10, 0xF3, 0x0F, 0x6F, 0x52, 0x20,
+            0xC4, 0xE2, 0x69, 0xB7, 0xC1, // vfmsubadd231ps
+            0x66, 0x41, 0x0F, 0x7E, 0xC2, // movd r10d,xmm0（ModRM C2：rm=2, B=1 → r10）
+            0x44, 0x89, 0xC2, // mov edx,r8d ← 213 lane0 -90.0 落进语义档比较的 RDX
+            0xF4,
+        ],
+        SSE_FP_FMA_ADDSUB,
         NO_REGS,
     ),
 ];
@@ -4096,6 +4157,66 @@ mod tests {
         assert_eq!(r[RDI] as u32, 0x4130_0000, "132 PS lane3 = 11.0");
         assert_eq!(r[RBX] as u32, 0x4080_0000, "213 PS lane0 = 4.0");
         assert_eq!(r[RBP] as u32, 0x40A0_0000, "231 PS lane0 = 5.0");
+    }
+
+    /// 0.58.0 / d39：篡改 vex_fma3_addsub 的 EAX（132 PS 偶 lane 90.0）一个位，语义档必抓。
+    #[test]
+    fn d39_semantic_profile_detects_tampered_fma_addsub_lane() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "vex_fma3_addsub").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RAX] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "FMA3 addsub 结果位篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[0]"));
+    }
+
+    /// 0.58.0 / d39：篡改 vex_fma3_addsub 的 RDX（213 PS 偶 lane -90.0 经 mov edx,r8d
+    /// 落入语义档比较的前 8 个寄存器）一个位，语义档必抓。
+    #[test]
+    fn d39_semantic_profile_detects_tampered_fma_addsub_213() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "vex_fma3_addsub").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RDX] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "FMA3 addsub 213 结果位篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[2]"));
+    }
+
+    /// 0.58.0 / d39：vex_fma3_addsub 解释器期望值核对（真机探针 / 独立复算口径）。
+    #[test]
+    fn d39_fma3_addsub_case_has_expected_interpreter_results() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "vex_fma3_addsub").unwrap();
+        let t = run_case(&mut b, c, 256);
+        assert!(matches!(t.end, EndReason::Halt));
+        let r = &t.records.last().unwrap().after.regs;
+        assert_eq!(r[RAX] as u32, 0x42b4_0000, "132 addsub lane0 = 90.0");
+        assert_eq!(r[RCX] as u32, 0x43d2_0000, "132 addsub lane1 = 420.0");
+        assert_eq!(r[RSI] as u32, 0x4459_8000, "132 addsub lane2 = 870.0");
+        assert_eq!(r[RDI] as u32, 0x44cd_0000, "132 addsub lane3 = 1640.0");
+        assert_eq!(r[RBX] as u32, 0x42dc_0000, "132 subadd lane0 = 110.0");
+        assert_eq!(r[RBP] as u32, 0x43be_0000, "132 subadd lane1 = 380.0");
+        assert_eq!(r[8] as u32, 0xc2b4_0000, "213 addsub lane0 = -90.0");
+        assert_eq!(
+            r[RDX] as u32, 0xc2b4_0000,
+            "213 addsub lane0 经 mov edx,r8d 落入 RDX"
+        );
+        assert_eq!(r[9] as u32, 0x4479_c000, "231 addsub lane0 = 999.0");
+        assert_eq!(r[10] as u32, 0x447a_4000, "231 subadd lane0 = 1001.0");
     }
 
     #[test]

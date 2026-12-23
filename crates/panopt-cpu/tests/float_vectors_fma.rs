@@ -126,7 +126,7 @@ fn float_vectors_fma_schema_and_digest() {
     let p = Path::new(TABLE);
     let text = std::fs::read_to_string(p).expect("float_vectors_fma.json 必须在册");
     assert_eq!(json_str(&text, "schema").as_deref(), Some("PANOPT-FVECT3"));
-    assert_eq!(json_str(&text, "version").as_deref(), Some("0.57.0"));
+    assert_eq!(json_str(&text, "version").as_deref(), Some("0.58.0"));
     let rows = load_rows(&text);
     assert_eq!(rows.len(), 4624, "2312 f64_fma + 2312 f32_fma");
     assert_eq!(rows.len(), 4624, "17×17×8×2");
@@ -145,6 +145,18 @@ fn float_vectors_fma_schema_and_digest() {
         && r.3 == "00000000"
         && r.4 == "3f800000"));
     assert!(rows.iter().any(|r| r.0 == "f32_fma" && r.4 == "7fc00001"));
+    // 0.58.0 / REG-016：无效运算（0×inf 等）的期望改为 x86 负 indefinite
+    // （0.57.0 的 FVECT3 曾写正 QNaN 0x7fc00000 / 0x7ff8000000000000，真机探针反证）
+    assert!(rows.iter().any(|r| r.0 == "f32_fma" && r.4 == "ffc00000"));
+    assert!(rows
+        .iter()
+        .any(|r| r.0 == "f64_fma" && r.4 == "fff8000000000000"));
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.0.starts_with("f32") && (r.4 == "7fc00000" || r.4 == "7ff8000000000000")),
+        "无效运算不得再期望正 QNaN"
+    );
 }
 
 #[test]

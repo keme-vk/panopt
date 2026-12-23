@@ -4586,7 +4586,9 @@ fn vex_fma3_sd_scalar_high64_preserved() {
 
 #[test]
 fn vex_fma3_nan_quiet_propagation_order() {
-    // 真机实测（0.57.0）：NaN 传播按 dst → vvvv → rm 的第一个 NaN 并 quiet 化
+    // 0.57.0 原注「dst → vvvv → rm」在多 NaN 冲突时不准确；0.58.0 REG-015 真机复测：
+    // 按语义操作数 (a→b→c)：132=dst→rm→vvvv、213=vvvv→dst→rm、231=vvvv→rm→dst。
+    // 下面三条各只有一个 NaN，因此仍然成立；多 NaN 冲突见 reg_015_*。
     // 1) dst QNaN（payload 1）→ 返回 quiet(dst)
     let q1 = 0x7fc0_0001u32;
     let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
@@ -4652,10 +4654,14 @@ fn vex_fma3_rejects_unsupported_vex_forms() {
     let code = [0x66, 0xC4, 0xE2, 0x69, 0x98, 0xC1, 0xF4];
     let (_, _, s) = run(&code);
     assert!(matches!(s, Step::Fault(_)), "VEX 前 66 前缀必须 Fault");
-    // 0x96/0x97（FMADDSUB/FMSUBADD）→ Fault（本版不做）
-    let code = [0xC4, 0xE2, 0x69, 0x96, 0xC1, 0xF4];
-    let (_, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "VFMADDSUB 未实现");
+    // 0x96 的 L=1（256 位）仍 Fault（0.58.0 只做 128 位 XMM 形态）
+    let code = [0xC4, 0xE2, 0x6D, 0x96, 0xC1, 0xF4];
+    let (c, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "VFMADDSUB L=1 未实现");
+    assert!(
+        c.unsupported_opcodes.contains(&0x0f96),
+        "L=1 VFMADDSUB 进报表"
+    );
 }
 
 #[test]
@@ -4697,4 +4703,341 @@ fn vex_fma3_unmapped_memory_operand_faults_without_partial_write() {
     });
     assert!(matches!(s, Step::Fault(_)));
     assert_eq!(c.xmm[0], orig, "Fault 时目的 XMM 不得部分写入");
+}
+
+// ---------------------------------------------------------------- 0.58.0 FMA3 addsub / REG-015 / REG-016
+//
+// 编码同 0.57.0 的 3 字节 VEX：低 nibble 6 = VFMADDSUB、7 = VFMSUBADD（仅打包 PS/PD）。
+// 真机探针（2026-12-23）：VFMADDSUB 偶 lane 减 / 奇 lane 加；VFMSUBADD 相反。
+// 驱动约定 fma_code(op, w, vvvv=2) → ModRM C1：dst = xmm0，rm = xmm1，vvvv = xmm2。
+
+#[test]
+fn vex_fma3_addsub_132_lane_pattern() {
+    let a32 = || {
+        f32x4([
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            4.0f32.to_bits(),
+        ])
+    };
+    let rm32 = || {
+        f32x4([
+            100.0f32.to_bits(),
+            200.0f32.to_bits(),
+            300.0f32.to_bits(),
+            400.0f32.to_bits(),
+        ])
+    };
+    let vv32 = || {
+        f32x4([
+            10.0f32.to_bits(),
+            20.0f32.to_bits(),
+            30.0f32.to_bits(),
+            40.0f32.to_bits(),
+        ])
+    };
+    // VFMADDSUB132PS：dst×rm ± vvvv = [100,400,900,1600] ± [10,20,30,40]
+    // 偶减 / 奇加 → [90, 420, 870, 1640]
+    let (c, _, s) = run_with(&fma_code(0x96, false, 2), |c_, _| {
+        c_.xmm[0] = a32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmaddsub132ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            90.0f32.to_bits(),
+            420.0f32.to_bits(),
+            870.0f32.to_bits(),
+            1640.0f32.to_bits()
+        ]),
+        "VFMADDSUB132PS 偶减奇加"
+    );
+    // VFMSUBADD132PS：偶加 / 奇减 → [110, 380, 930, 1560]
+    let (c, _, s) = run_with(&fma_code(0x97, false, 2), |c_, _| {
+        c_.xmm[0] = a32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmsubadd132ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            110.0f32.to_bits(),
+            380.0f32.to_bits(),
+            930.0f32.to_bits(),
+            1560.0f32.to_bits()
+        ]),
+        "VFMSUBADD132PS 偶加奇减"
+    );
+    // PD（W=1，2 lane）：[1,2]×[100,200] ± [10,20] → fmaddsub [90,420] / fmsubadd [110,380]
+    let (c, _, s) = run_with(&fma_code(0x96, true, 2), |c_, _| {
+        c_.xmm[0] = f64x2(1.0f64.to_bits(), 2.0f64.to_bits());
+        c_.xmm[1] = f64x2(100.0f64.to_bits(), 200.0f64.to_bits());
+        c_.xmm[2] = f64x2(10.0f64.to_bits(), 20.0f64.to_bits());
+    });
+    halted(&s, "vfmaddsub132pd");
+    assert_eq!(
+        c.xmm[0],
+        f64x2(90.0f64.to_bits(), 420.0f64.to_bits()),
+        "VFMADDSUB132PD"
+    );
+    let (c, _, s) = run_with(&fma_code(0x97, true, 2), |c_, _| {
+        c_.xmm[0] = f64x2(1.0f64.to_bits(), 2.0f64.to_bits());
+        c_.xmm[1] = f64x2(100.0f64.to_bits(), 200.0f64.to_bits());
+        c_.xmm[2] = f64x2(10.0f64.to_bits(), 20.0f64.to_bits());
+    });
+    halted(&s, "vfmsubadd132pd");
+    assert_eq!(
+        c.xmm[0],
+        f64x2(110.0f64.to_bits(), 380.0f64.to_bits()),
+        "VFMSUBADD132PD"
+    );
+}
+
+#[test]
+fn vex_fma3_addsub_orders_213_231() {
+    let rm32 = || {
+        f32x4([
+            100.0f32.to_bits(),
+            200.0f32.to_bits(),
+            300.0f32.to_bits(),
+            400.0f32.to_bits(),
+        ])
+    };
+    let vv32 = || {
+        f32x4([
+            10.0f32.to_bits(),
+            20.0f32.to_bits(),
+            30.0f32.to_bits(),
+            40.0f32.to_bits(),
+        ])
+    };
+    let dst32 = || {
+        f32x4([
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            4.0f32.to_bits(),
+        ])
+    };
+    // 213：vvvv×dst ± rm = [10,40,90,160] ± [100,200,300,400] → fmaddsub [-90,240,-210,560]
+    let (c, _, s) = run_with(&fma_code(0xA6, false, 2), |c_, _| {
+        c_.xmm[0] = dst32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmaddsub213ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            (-90.0f32).to_bits(),
+            240.0f32.to_bits(),
+            (-210.0f32).to_bits(),
+            560.0f32.to_bits()
+        ]),
+        "VFMADDSUB213PS"
+    );
+    let (c, _, s) = run_with(&fma_code(0xA7, false, 2), |c_, _| {
+        c_.xmm[0] = dst32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmsubadd213ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            110.0f32.to_bits(),
+            (-160.0f32).to_bits(),
+            390.0f32.to_bits(),
+            (-240.0f32).to_bits()
+        ]),
+        "VFMSUBADD213PS"
+    );
+    // 231：vvvv×rm ± dst = [1000,2000,3000,4000] ± [1,2,3,4] → fmaddsub [999,4002,8997,16004]
+    let (c, _, s) = run_with(&fma_code(0xB6, false, 2), |c_, _| {
+        c_.xmm[0] = dst32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmaddsub231ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            999.0f32.to_bits(),
+            4002.0f32.to_bits(),
+            8997.0f32.to_bits(),
+            16004.0f32.to_bits()
+        ]),
+        "VFMADDSUB231PS"
+    );
+    let (c, _, s) = run_with(&fma_code(0xB7, false, 2), |c_, _| {
+        c_.xmm[0] = dst32();
+        c_.xmm[1] = rm32();
+        c_.xmm[2] = vv32();
+    });
+    halted(&s, "vfmsubadd231ps");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            1001.0f32.to_bits(),
+            3998.0f32.to_bits(),
+            9003.0f32.to_bits(),
+            15996.0f32.to_bits()
+        ]),
+        "VFMSUBADD231PS"
+    );
+}
+
+#[test]
+fn vex_fma3_addsub_memory_operand_rm() {
+    // VFMADDSUB132PS xmm0, xmm2(vvvv), [rdx]：C4 E2 69 96 02
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x69, 0x96, 0x02, 0xF4], |c_, m| {
+        c_.xmm[0] = f32x4([
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            4.0f32.to_bits(),
+        ]);
+        c_.xmm[2] = f32x4([
+            10.0f32.to_bits(),
+            20.0f32.to_bits(),
+            30.0f32.to_bits(),
+            40.0f32.to_bits(),
+        ]);
+        let mem = f32x4([
+            100.0f32.to_bits(),
+            200.0f32.to_bits(),
+            300.0f32.to_bits(),
+            400.0f32.to_bits(),
+        ]);
+        m.write(0x9100, &mem.to_le_bytes()).unwrap();
+        c_.regs[RDX] = 0x9100;
+    });
+    halted(&s, "addsub mem");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([
+            90.0f32.to_bits(),
+            420.0f32.to_bits(),
+            870.0f32.to_bits(),
+            1640.0f32.to_bits()
+        ]),
+        "内存 rm 的 VFMADDSUB132PS"
+    );
+}
+
+#[test]
+fn reg_015_fma3_nan_priority_follows_operand_order() {
+    // 0.57.0（REG-015）：固定按 dst→vvvv→rm 扫 NaN；真机按语义操作数 (a→b→c)。
+    let q1 = 0x7fc0_0001u32;
+    let q2 = 0x7fc0_0002u32;
+    let one = 1.0f32.to_bits();
+    // 132 packed：dst=1、rm=q2、vvvv=q1 → 语义 (dst, rm, vvvv) → q2（旧实现取 q1）
+    let (c, _, s) = run_with(&fma_code(0x96, false, 2), |c_, _| {
+        c_.xmm[0] = f32x4([one; 4]);
+        c_.xmm[1] = f32x4([q2; 4]);
+        c_.xmm[2] = f32x4([q1; 4]);
+    });
+    halted(&s, "reg015 132 packed");
+    assert_eq!(c.xmm[0], f32x4([q2; 4]), "132 应先取 rm(q2) 再 vvvv(q1)");
+    // 213 packed：dst=q2、rm=1、vvvv=q1 → 语义 (vvvv, dst, rm) → q1（旧实现先 dst → q2）
+    let (c, _, s) = run_with(&fma_code(0xA6, false, 2), |c_, _| {
+        c_.xmm[0] = f32x4([q2; 4]);
+        c_.xmm[1] = f32x4([one; 4]);
+        c_.xmm[2] = f32x4([q1; 4]);
+    });
+    halted(&s, "reg015 213 packed");
+    assert_eq!(c.xmm[0], f32x4([q1; 4]), "213 应先取 vvvv(q1)");
+    // 231 packed：dst=q1、rm=q2、vvvv=1 → 语义 (vvvv, rm, dst) → q2（旧实现先 dst → q1）
+    let (c, _, s) = run_with(&fma_code(0xB6, false, 2), |c_, _| {
+        c_.xmm[0] = f32x4([q1; 4]);
+        c_.xmm[1] = f32x4([q2; 4]);
+        c_.xmm[2] = f32x4([one; 4]);
+    });
+    halted(&s, "reg015 231 packed");
+    assert_eq!(c.xmm[0], f32x4([q2; 4]), "231 应先取 rm(q2)");
+    // 标量 132SS：dst=1、rm=q2、vvvv=q1 → q2，且高 96 位保留
+    let high = (0xdead_beefu128 << 64) | (0x1234_5678u128 << 32);
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = high | one as u128;
+        c_.xmm[1] = q2 as u128;
+        c_.xmm[2] = q1 as u128;
+    });
+    halted(&s, "reg015 132ss");
+    assert_eq!(c.xmm[0] as u32, q2, "SS 132 应取 rm(q2)");
+    assert_eq!(c.xmm[0] >> 32, high >> 32, "SS 高 96 位保留");
+    // 标量 231SS：dst=q1、rm=q2、vvvv=1 → 语义 (vvvv, rm, dst) → q2
+    let (c, _, s) = run_with(&fma_code(0xBB, false, 2), |c_, _| {
+        c_.xmm[0] = q1 as u128;
+        c_.xmm[1] = q2 as u128;
+        c_.xmm[2] = one as u128;
+    });
+    halted(&s, "reg015 231ss");
+    assert_eq!(c.xmm[0] as u32, q2, "SS 231 应取 rm(q2)");
+    // 标量 SD 132：dst=1.0、rm=q2、vvvv=q1 → q2
+    let qd1 = 0x7ff8_0000_0000_0001u64;
+    let qd2 = 0x7ff8_0000_0000_0002u64;
+    let (c, _, s) = run_with(&fma_code(0x99, true, 2), |c_, _| {
+        c_.xmm[0] = 1.0f64.to_bits() as u128;
+        c_.xmm[1] = qd2 as u128;
+        c_.xmm[2] = qd1 as u128;
+    });
+    halted(&s, "reg015 132sd");
+    assert_eq!(c.xmm[0] as u64, qd2, "SD 132 应取 rm(qd2)");
+}
+
+#[test]
+fn reg_016_fma3_invalid_operations_yield_x86_indefinite() {
+    // 0.57.0（REG-016）：0×inf / inf−inf 返回正 QNaN（0x7FC00000 / 0x7FF8…）；
+    // 真机（0.58.0 探针）与 SSE fp32_result/fp64_result 均为负 indefinite。
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = 0u128; // dst = +0
+        c_.xmm[1] = f32s(f32::INFINITY); // rm
+        c_.xmm[2] = f32s(1.0); // vvvv
+    });
+    halted(&s, "reg016 ss 0*inf");
+    assert_eq!(c.xmm[0] as u32, 0xffc0_0000, "SS 0×inf → 负 indefinite");
+    let (c, _, s) = run_with(&fma_code(0x99, true, 2), |c_, _| {
+        c_.xmm[0] = 0u128;
+        c_.xmm[1] = f64x2(f64::INFINITY.to_bits(), 0);
+        c_.xmm[2] = f64x2(1.0f64.to_bits(), 0);
+    });
+    halted(&s, "reg016 sd 0*inf");
+    assert_eq!(
+        c.xmm[0] as u64, 0xfff8_0000_0000_0000u64,
+        "SD 0×inf → 负 indefinite"
+    );
+    // inf − inf（132：dst=inf × rm=1 + vvvv=-inf）
+    let (c, _, s) = run_with(&fma_code(0x99, false, 2), |c_, _| {
+        c_.xmm[0] = f32s(f32::INFINITY);
+        c_.xmm[1] = f32s(1.0);
+        c_.xmm[2] = f32s(f32::NEG_INFINITY);
+    });
+    halted(&s, "reg016 ss inf-inf");
+    assert_eq!(c.xmm[0] as u32, 0xffc0_0000, "SS inf−inf → 负 indefinite");
+    // 打包 lane 独立：lane0/2 = 0×inf → 负 indefinite；lane1/3 = 1×4+1 = 5
+    let (c, _, s) = run_with(&fma_code(0x96, false, 2), |c_, _| {
+        c_.xmm[0] = f32x4([
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ]);
+        c_.xmm[1] = f32x4([
+            f32::INFINITY.to_bits(),
+            4.0f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            4.0f32.to_bits(),
+        ]);
+        c_.xmm[2] = f32x4([1.0f32.to_bits(); 4]);
+    });
+    halted(&s, "reg016 packed");
+    assert_eq!(
+        c.xmm[0],
+        f32x4([0xffc0_0000, 5.0f32.to_bits(), 0xffc0_0000, 5.0f32.to_bits()]),
+        "打包 lane 独立 indefinite / 正常值"
+    );
 }
