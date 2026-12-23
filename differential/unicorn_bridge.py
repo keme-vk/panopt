@@ -48,10 +48,11 @@ BACKEND = "unicorn-x86_64"
 # Unicorn 的 x86 译码器不认 VEX.FMA。
 # 0.59.0：Unicorn 2.1.4 的 x87 控制字 PC/RC 不生效（PC=24/53/64 结果相同，ADR 0056
 # 实测），且 PFBT v1 没有 x87 状态字段（ST/TOP/控制字/状态字）→ x87 case 不能作为
-# 真后端差分对象；本桥显式跳过 x87_fpu_subset。
-# 本桥把这 4 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
-# FMA3 / x87 的正确性由 FVECT3/FVECT4/FVECT5 期望值表（Python 独立复算 + libm /
-# 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 / 0059 已登记
+# 真后端差分对象；本桥显式跳过 x87_fpu_subset。0.60.0 的 x87_fpu_cmp（比较/条件码/
+# FILD/FIST/FISTTP）同属 x87 子集，沿用同一跳过。
+# 本桥把这 5 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
+# FMA3 / x87 的正确性由 FVECT3/FVECT4/FVECT5/FVECT6 期望值表（Python 独立复算 + libm /
+# 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 / 0059 / 0060 已登记
 # 「FMA3 / x87 无 Unicorn 真后端」）。
 # 跳过清单是白名单：只允许这里列出的 case 名被跳过，其它 case 缺失会由
 # `cpu-diff --foreign` 的 cases 计数断言（110）暴露出来。
@@ -61,6 +62,7 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         "vex_fma3_packed",
         "vex_fma3_addsub",
         "x87_fpu_subset",
+        "x87_fpu_cmp",
     }
 )
 REGS = [

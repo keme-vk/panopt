@@ -382,18 +382,18 @@ fn x87_stack_faults_are_fail_closed() {
 
 #[test]
 fn x87_unsupported_forms_register_extended_opcode() {
-    // D8 /2 FCOM m32（D8 13）不在子集：Fault + unsupported_opcodes 记录 0xd813。
-    let code = [0xD8u8, 0x13, 0xF4];
+    // 0.60.0 起 FCOM m32（D8 /2）与 FCOM ST(1)（D8 D1）已实现；
+    // 仍不支持的 D9 E0 FCHS → 0xd9e0，D9 E8 FLD1 → 0xd9e8。
+    let code = [0xD9u8, 0xE0, 0xF4];
     let (mut c, mut m) = setup(&code, &[0u8; 0x48]);
     let s = c.step(&mut m);
     assert!(matches!(s, Step::Fault(_)));
-    assert!(c.unsupported_opcodes.contains(&0xD813));
-    // mod=3 的 FCOM ST(1)（D8 D1）→ 0xd8d1。
-    let code2 = [0xD8u8, 0xD1, 0xF4];
+    assert!(c.unsupported_opcodes.contains(&0xD9E0));
+    let code2 = [0xD9u8, 0xE8, 0xF4];
     let (mut c, mut m) = setup(&code2, &[0u8; 0x48]);
     let s = c.step(&mut m);
     assert!(matches!(s, Step::Fault(_)));
-    assert!(c.unsupported_opcodes.contains(&0xD8D1));
+    assert!(c.unsupported_opcodes.contains(&0xD9E8));
     // 对照：真正未实现的单字节 opcode 仍按原编码登记（0xd4 AAM）。
     let (mut c, mut m) = setup(&[0xD4u8, 0x0A, 0xF4], &[0u8; 0x48]);
     let _ = c.step(&mut m);

@@ -152,3 +152,13 @@
   8×80 位槽 + TOP + 控制字 + 状态字 + tag；FVECT5 5331 行（Python 独立复算 + 真机探针 5331/5331 一致）。
   **x87 无 Unicorn 真后端**（控制字 PC/RC 不生效、PFBT v1 无 x87 状态字段），与 FMA3 同口径。
 - 下一步按本 ADR 的顺序：x87 比较/条件码 + FILD/FISTP（建议 0.60.0）→ AVX 最后（需先改 `Cpu.xmm` 类型）。
+
+## 0.60.0 进度注记（2026-12-24）
+
+- **x87 比较/条件码 + 整数转换已落地**（0.60.0，ADR 0060）：`FCOM/FCOMP`（D8/DC /2,/3 与 D8/DC ST(i)）、
+  `FUCOM/FUCOMP`（DD E0+i/E8+i）、`FCOMPP`（DE D9）/`FUCOMPP`（DA E9）、`FTST`（D9 E4）、`FXAM`（D9 E5，空栈合法 0101）、
+  `FCOMI/FUCOMI/FCOMIP/FUCOMIP`（DB/DF F0+i/E8+i）、`FCMOVB/E/BE/U` 与 `FCMOVNB/NE/NBE/NU`（空 ST(i) 无论条件真伪 Fault + IE|SF）；
+  `FILD` m16/m32/m64、`FIST` m16/m32、`FISTP` m16/m32/m64、`FISTTP` m16/m32/m64；
+  FVECT6 6483 行（Python 独立复算 + 真机探针 6483/6483 一致）。
+  **x87 仍无 Unicorn 真后端**（控制字 PC/RC 不生效、PFBT v1 无 x87 状态字段），与 FMA3 同口径。
+- 下一步按本 ADR 的顺序：**AVX 最后**（需先改 `Cpu.xmm` 类型；Unicorn 不支持 AVX → 期望值源用真机探针 + 权威表）。

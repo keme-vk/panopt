@@ -2828,6 +2828,148 @@ impl Cpu {
         self.x87_sw &= !crate::x87::C1;
     }
 
+    /// 0.60.0：FIST/FISTP/FISTTP —— 只重写 C1（其它 C 位保留，真机探针），
+    /// 并把 fl 里的粘滞标志（PE/IE）并入状态字。
+    fn x87_set_c1(&mut self, fl: u16) {
+        self.x87_sw |= fl & 0x003F;
+        self.x87_sw = (self.x87_sw & !crate::x87::C1) | (fl & crate::x87::C1);
+    }
+
+    /// 0.60.0：FILD m16/m32/m64 → 压栈（只清 C1）。
+    fn x87_fild_mem(&mut self, mem: &mut GuestMemory, addr: u64, bits: u32) -> Exec {
+        let v: i64 = match bits {
+            16 => {
+                let mut b = [0u8; 2];
+                match mem.read(addr, &mut b) {
+                    Ok(()) => i16::from_le_bytes(b) as i64,
+                    Err(e) => return Exec::Fault(format!("x87 FILD m16 读取失败: {e}")),
+                }
+            }
+            32 => match mem.read_u32(addr) {
+                Ok(w) => w as i32 as i64,
+                Err(e) => return Exec::Fault(format!("x87 FILD m32 读取失败: {e}")),
+            },
+            _ => match mem.read_u64(addr) {
+                Ok(w) => w as i64,
+                Err(e) => return Exec::Fault(format!("x87 FILD m64 读取失败: {e}")),
+            },
+        };
+        self.x87_clear_c1();
+        match self.x87_push(crate::x87::fild(v)) {
+            Ok(()) => Exec::Normal,
+            Err(e) => Exec::Fault(e),
+        }
+    }
+
+    /// 0.60.0：FIST/FISTP/FISTTP 公共路径（读 ST0 → 转换 → 写内存 → 按需弹栈）。
+    fn x87_fist_mem(
+        &mut self,
+        mem: &mut GuestMemory,
+        addr: u64,
+        bits: u32,
+        cw: u16,
+        truncate: bool,
+        pop: bool,
+    ) -> Exec {
+        let v = match self.x87_read_st(0) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let (out, fl) = crate::x87::fist(v, bits, cw, truncate);
+        let res = match bits {
+            16 => mem.write(addr, &(out as u16).to_le_bytes()),
+            32 => mem.write_u32(addr, out as u32),
+            _ => mem.write_u64(addr, out),
+        };
+        if let Err(e) = res {
+            return Exec::Fault(format!("x87 FIST m{bits} 写入失败: {e}"));
+        }
+        self.x87_set_c1(fl);
+        if pop {
+            self.x87_pop();
+        }
+        Exec::Normal
+    }
+
+    /// 0.60.0：FCMOVcc —— 条件为真时 ST(0) ← ST(i)；读空 ST(i) 无论条件真伪都置 IE|SF
+    /// 并返回 Fault（真机探针确认：条件为假也触发 stack fault；本模型 fail-closed）。
+    fn x87_fcmov(&mut self, i: u8, cond: bool) -> Exec {
+        if let Err(e) = self.x87_read_st(0) {
+            return Exec::Fault(e);
+        }
+        let si = match self.x87_read_st(i) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        if cond {
+            self.x87_set_st(0, si);
+        }
+        Exec::Normal
+    }
+
+    /// 0.60.0：FCOM/FCOMP m32/m64（比较 ST(0) 与内存操作数；pop=true 为 FCOMP）。
+    /// 内存操作数先经 fld32/fld64 转换（SNaN 静默化等转换标志与比较标志合并）。
+    fn x87_fcom_mem(&mut self, mem: &mut GuestMemory, addr: u64, bits: u32, pop: bool) -> Exec {
+        let (mv, conv) = if bits == 32 {
+            let w = match mem.read_u32(addr) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(format!("x87 FCOM m32 读取失败: {e}")),
+            };
+            crate::x87::fld32(w)
+        } else {
+            let w = match mem.read_u64(addr) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(format!("x87 FCOM m64 读取失败: {e}")),
+            };
+            crate::x87::fld64(w)
+        };
+        let s0 = match self.x87_read_st(0) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let fl = crate::x87::compare(s0, mv, crate::x87::CmpKind::Fcom);
+        self.x87_apply_flags(conv | fl);
+        if pop {
+            self.x87_pop();
+        }
+        Exec::Normal
+    }
+
+    /// 0.60.0：FCOM/FCOMP/FUCOM/FUCOMP ST(i)（比较 ST(0) 与 ST(i)）。
+    fn x87_fcom_reg(&mut self, i: u8, kind: crate::x87::CmpKind, pop: bool) -> Exec {
+        let s0 = match self.x87_read_st(0) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let si = match self.x87_read_st(i) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let fl = crate::x87::compare(s0, si, kind);
+        self.x87_apply_flags(fl);
+        if pop {
+            self.x87_pop();
+        }
+        Exec::Normal
+    }
+
+    /// 0.60.0：FCOMPP / FUCOMPP（比较 ST(0) 与 ST(1)，弹栈两次）。
+    fn x87_fcompp(&mut self, kind: crate::x87::CmpKind) -> Exec {
+        let s0 = match self.x87_read_st(0) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let s1 = match self.x87_read_st(1) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let fl = crate::x87::compare(s0, s1, kind);
+        self.x87_apply_flags(fl);
+        self.x87_pop();
+        self.x87_pop();
+        Exec::Normal
+    }
+
     fn x87_push(&mut self, v: u128) -> Result<(), String> {
         let dst = (self.x87_top + 7) & 7;
         let sh = dst as u32 * 2;
@@ -2923,6 +3065,9 @@ impl Cpu {
             };
             match (op, reg) {
                 (0xd8, r) => {
+                    if r == 2 || r == 3 {
+                        return self.x87_fcom_mem(mem, addr, 32, r == 3);
+                    }
                     let kind = match kind_mem(r) {
                         Some(k) => k,
                         None => return self.x87_unsupported(op, b, start),
@@ -2942,6 +3087,9 @@ impl Cpu {
                     Exec::Normal
                 }
                 (0xdc, r) => {
+                    if r == 2 || r == 3 {
+                        return self.x87_fcom_mem(mem, addr, 64, r == 3);
+                    }
                     let kind = match kind_mem(r) {
                         Some(k) => k,
                         None => return self.x87_unsupported(op, b, start),
@@ -3055,6 +3203,18 @@ impl Cpu {
                     self.x87_pop();
                     Exec::Normal
                 }
+                // ---- 0.60.0：比较与整数转换（内存形态）----
+                (0xdb, 0) => self.x87_fild_mem(mem, addr, 32),
+                (0xdf, 0) => self.x87_fild_mem(mem, addr, 16),
+                (0xdf, 5) => self.x87_fild_mem(mem, addr, 64),
+                (0xdb, 1) => self.x87_fist_mem(mem, addr, 32, self.x87_cw, true, true),
+                (0xdb, 2) => self.x87_fist_mem(mem, addr, 32, self.x87_cw, false, false),
+                (0xdb, 3) => self.x87_fist_mem(mem, addr, 32, self.x87_cw, false, true),
+                (0xdf, 1) => self.x87_fist_mem(mem, addr, 16, self.x87_cw, true, true),
+                (0xdf, 2) => self.x87_fist_mem(mem, addr, 16, self.x87_cw, false, false),
+                (0xdf, 3) => self.x87_fist_mem(mem, addr, 16, self.x87_cw, false, true),
+                (0xdf, 7) => self.x87_fist_mem(mem, addr, 64, self.x87_cw, false, true),
+                (0xdd, 1) => self.x87_fist_mem(mem, addr, 64, self.x87_cw, true, true),
                 _ => self.x87_unsupported(op, b, start),
             }
         } else {
@@ -3171,6 +3331,76 @@ impl Cpu {
                     // FNSTSW AX
                     self.regs[RAX] = (self.regs[RAX] & !0xFFFF) | self.x87_sw as u64;
                     Exec::Normal
+                }
+                // ---- 0.60.0：比较 / 条件码 / FCMOVcc（寄存器形态）----
+                (0xd8, 2) | (0xd8, 3) => self.x87_fcom_reg(rm, x87::CmpKind::Fcom, reg == 3),
+                (0xdc, 2) | (0xdc, 3) => self.x87_fcom_reg(rm, x87::CmpKind::Fcom, reg == 3),
+                (0xdd, 4) => self.x87_fcom_reg(rm, x87::CmpKind::Fucom, false),
+                (0xdd, 5) => self.x87_fcom_reg(rm, x87::CmpKind::Fucom, true),
+                (0xde, 3) if b == 0xd9 => self.x87_fcompp(x87::CmpKind::Fcom),
+                (0xda, 5) if b == 0xe9 => self.x87_fcompp(x87::CmpKind::Fucom),
+                (0xd9, 4) if b == 0xe4 => {
+                    // FTST：ST0 与 +0.0 的 FCOM 语义比较。
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let fl = x87::ftst(s0);
+                    self.x87_apply_flags(fl);
+                    Exec::Normal
+                }
+                (0xd9, 4) if b == 0xe5 => {
+                    // FXAM：空栈合法（0101，不触发 stack fault）。
+                    let phys = (self.x87_top & 7) as usize;
+                    let empty = (self.x87_tag >> (phys * 2)) & 3 == 3;
+                    let fl = if empty {
+                        x87::FXAM_EMPTY
+                    } else {
+                        x87::fxam(self.x87_st[phys])
+                    };
+                    self.x87_apply_flags(fl);
+                    Exec::Normal
+                }
+                (0xdb, 6) | (0xdb, 5) | (0xdf, 6) | (0xdf, 5) => {
+                    // FCOMI/FUCOMI/FCOMIP/FUCOMIP：reg 6 = FCOMI 类（任意 NaN 置 IE），
+                    // reg 5 = FUCOMI 类（仅 SNaN）；op=DF 为带弹栈的 I 版本。
+                    let quiet = reg == 6;
+                    let pop = op == 0xdf;
+                    let s0 = match self.x87_read_st(0) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let si = match self.x87_read_st(rm) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    };
+                    let (ef, swf) = x87::comi(s0, si, quiet);
+                    self.flags = (self.flags & !(CF | PF | AF | ZF | SF | OF)) | (ef as u64);
+                    self.x87_sw |= swf;
+                    if pop {
+                        self.x87_pop();
+                    }
+                    Exec::Normal
+                }
+                (0xda, r) if r <= 3 => {
+                    // FCMOVB / FCMOVE / FCMOVBE / FCMOVU
+                    let cond = match r {
+                        0 => self.flag(CF),
+                        1 => self.flag(ZF),
+                        2 => self.flag(CF) || self.flag(ZF),
+                        _ => self.flag(PF),
+                    };
+                    self.x87_fcmov(rm, cond)
+                }
+                (0xdb, r) if r <= 3 => {
+                    // FCMOVNB / FCMOVNE / FCMOVNBE / FCMOVNU
+                    let cond = match r {
+                        0 => !self.flag(CF),
+                        1 => !self.flag(ZF),
+                        2 => !self.flag(CF) && !self.flag(ZF),
+                        _ => !self.flag(PF),
+                    };
+                    self.x87_fcmov(rm, cond)
                 }
                 _ => self.x87_unsupported(op, b, start),
             }

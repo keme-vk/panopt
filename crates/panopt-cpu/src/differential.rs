@@ -469,6 +469,21 @@ const X87_FPU_DATA: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// 0.60.0 / WP3.7：x87 比较/条件码 + FILD/FIST 差分数据（0x80 字节）。
+/// +0x00 80 位 1.5；+0x10 80 位 2.5；+0x20 80 位 1.0；+0x30 f32 2.5；+0x34 i32 -12345；
+/// +0x40 控制字 0x037F；+0x50 FISTP m32 输出；+0x54 FISTTP m32 输出；
+/// +0x60 FCMOV 输出（80 位 1.5）。
+const X87_CMP_DATA: &[u8] = &[
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0xFF, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x20, 0x40, 0xC7, 0xCF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x7F, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// 0.49.0 / WP3.7：SSE 打包浮点差分数据（A32/B32/A64/B64 各 16 字节）。
 /// f32：A=[1,2,3,4] B=[2,2,1,2]；f64：A=[1,2] B=[3,4]。
 const SSE_PACKED_FP: &[u8] = &[
@@ -1922,6 +1937,61 @@ static CASES: &[ProgramCase] = &[
             0xF4,
         ],
         X87_FPU_DATA,
+        NO_REGS,
+    ),
+    // 0.60.0 / WP3.7：x87 比较/条件码 + FILD/FIST/FISTTP/FCMOV 子集。
+    // Unicorn 2.1.4 控制字不生效且 PFBT v1 无 x87 状态字段 → 白名单跳过；
+    // 结果由 FVECT6 6483 行 + 真机探针 + float_vectors_x87_cmp 测试锚定（ADR 0060）。
+    case(
+        "x87_fpu_cmp",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            // --- Part A：FLDCW/FLD/FCOM m32/FNSTSW AX/ECX；FILD/FISTP m32/EAX
+            0xDB, 0xE3, // finit
+            0xD9, 0x6A, 0x40, // fldcw [rdx+0x40] = 0x037F
+            0xDB, 0x2A, // fld m80 [rdx] ← 1.5
+            0xD8, 0x52, 0x30, // fcom m32 [rdx+0x30] ← 2.5 → 1.5<2.5：C0 + TOP=7
+            0xDF, 0xE0, // fnstsw ax
+            0x89, 0xC1, // mov ecx,eax → 0x3900
+            0xDD, 0xD8, // fstp st(0)
+            // --- Part B：FCOMI/FUCOMI/LAHF；FCMOVNB（CF=0 取 ST1）/FSTP m80
+            0xDB, 0xE3, // finit
+            0xDB, 0x2A, // fld 1.5
+            0xDB, 0x6A, 0x10, // fld m80 2.5 → ST0=2.5,ST1=1.5
+            0xDB, 0xF1, // fcomi st,st(1) → 大于（CF=0,PF=0,ZF=0）
+            0x9F, // lahf → AH=0x02
+            0x0F, 0xB6, 0xF4, // movzx esi,ah → 0x02
+            0xDB, 0xE9, // fucomi st,st(1) → 大于
+            0xDB, 0xC1, // fcmovnb st,st(1) ← CF=0 取 ST1=1.5
+            0xDB, 0x7A, 0x60, // fstp m80 [rdx+0x60] ← 1.5
+            0x4C, 0x8B, 0x52, 0x60, // mov r10,[rdx+0x60] ← C000000000000000
+            0x44, 0x0F, 0xB7, 0x5A, 0x68, // movzx r11d,word [rdx+0x68] ← 3FFF
+            // --- Part C：FXAM/FTST → EDI/EBX；FISTTP m32 → R8
+            0xDB, 0xE3, // finit
+            0xDB, 0x2A, // fld 1.5
+            0xD9, 0xE5, // fxam → 正规（正）：C2 + TOP=7 → 0x3C00
+            0xDD, 0x7A,
+            0x58, // fnstsw [rdx+0x58]（不碰 EAX，避免覆盖 Part A 的 FISTP 结果）
+            0x8B, 0x7A, 0x58, // mov edi,[rdx+0x58]
+            0xD9, 0xE4, // ftst → 1.5>0：全 0 + TOP=7 → 0x3800
+            0xDD, 0x7A, 0x58, // fnstsw [rdx+0x58]
+            0x8B, 0x5A, 0x58, // mov ebx,[rdx+0x58]
+            0xDB, 0x4A, 0x54, // fisttp m32 [rdx+0x54] ← 1.5→1
+            0x44, 0x8B, 0x42, 0x54, // mov r8d,[rdx+0x54] → 1
+            // --- Part D：FCOMPP（弹两次）→ R9
+            0xDB, 0xE3, // finit
+            0xDB, 0x2A, // fld 1.5
+            0xDB, 0x6A, 0x20, // fld m80 1.0 → ST0=1.0,ST1=1.5
+            0xDE, 0xD9, // fcompp → 1.0<1.5：C0；弹两次 TOP=0
+            0xDD, 0x7A, 0x58, // fnstsw [rdx+0x58]
+            0x44, 0x8B, 0x4A, 0x58, // mov r9d,[rdx+0x58] → 0x0100
+            // --- Part E：FILD/FISTP 往返放在最后（Part B 的 LAHF 会写 AH，不能提前写 EAX）
+            0xDB, 0x42, 0x34, // fild m32 [rdx+0x34] ← -12345
+            0xDB, 0x5A, 0x50, // fistp m32 [rdx+0x50]
+            0x8B, 0x42, 0x50, // mov eax,[rdx+0x50] → 0xFFFFCFC7
+            0xF4,
+        ],
+        X87_CMP_DATA,
         NO_REGS,
     ),
 ];
@@ -4316,6 +4386,62 @@ mod tests {
         assert_eq!(r[RSI], 0x3FFE, "2/3 @PC53+inf 指数+符号");
         assert_eq!(r[RAX], 0x9000_0000_0000_0000, "2.25 尾数");
         assert_eq!(r[RBX], 0x4000, "2.25 指数+符号");
+    }
+
+    /// 0.60.0 / d41：篡改 x87_fpu_cmp 的 FCOM 比较标志（ECX=0x3900）一个位，语义档必抓。
+    #[test]
+    fn d41_semantic_profile_detects_tampered_x87_compare_flags() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_cmp").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RCX] ^= 0x100;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "x87 比较标志篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[1]"));
+    }
+
+    /// 0.60.0 / d41：篡改 x87_fpu_cmp 的 FISTP 结果（EAX=0xFFFFCFC7）一个位，语义档必抓。
+    #[test]
+    fn d41_semantic_profile_detects_tampered_x87_fist_result() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_cmp").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RAX] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "x87 FIST 结果篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[0]"));
+    }
+
+    /// 0.60.0 / d41：x87_fpu_cmp 解释器期望值核对（真机探针 / FVECT6 口径）。
+    #[test]
+    fn d41_x87_fpu_cmp_case_has_expected_interpreter_results() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "x87_fpu_cmp").unwrap();
+        let t = run_case(&mut b, c, 256);
+        assert!(matches!(t.end, EndReason::Halt));
+        let r = &t.records.last().unwrap().after.regs;
+        assert_eq!(r[RDX], DATA_ADDR, "数据基址");
+        assert_eq!(r[RCX], 0x3900, "FCOM m32 1.5<2.5：C0 + TOP=7");
+        assert_eq!(r[RAX], 0xFFFF_CFC7, "FILD -12345 → FISTP m32 往返");
+        assert_eq!(r[RSI], 0x02, "FCOMI 大于 → LAHF.AH=0x02（CF=PF=ZF=0）");
+        assert_eq!(r[RDI], 0x3C00, "FXAM 正规（正）→ C2 + TOP=7");
+        assert_eq!(r[RBX], 0x3800, "FTST 1.5>0 → 全 0 + TOP=7");
+        assert_eq!(r[8], 1, "FISTTP 1.5 向零 → 1");
+        assert_eq!(r[9], 0x0100, "FCOMPP 1.0<1.5 → C0，弹两次后 TOP=0");
+        assert_eq!(r[10], 0xC000_0000_0000_0000, "FCMOVNB 取 1.5 的尾数");
+        assert_eq!(r[11], 0x3FFF, "FCMOVNB 取 1.5 的指数+符号");
     }
 
     #[test]

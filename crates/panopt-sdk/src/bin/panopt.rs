@@ -87,7 +87,7 @@ fn usage() {
          \x20                                      # ABI 缺口 Top-N JSON：unknown / observed 分开统计\n\
          \x20 panopt cpu-diff [--inject] [--verbose] [--max-steps N]\n\
          \x20                                      # CPU 后端差分骨架；--inject 故意制造偏差验证门禁\n\
-         \x20 panopt cpu-diff --emit-cases          # 导出 114 个 case 定义给外部后端\n\
+         \x20 panopt cpu-diff --emit-cases          # 导出 115 个 case 定义给外部后端\n\
          \x20 panopt cpu-diff --emit-foreign        # 导出内置解释器的 PFBT v1 参考轨迹\n\
          \x20 panopt cpu-diff --foreign <file> [--strict]  # 导入外部后端轨迹并对照（默认语义档）\n\
          \x20 panopt cpu-diff --foreign <file> --classify  # 严格档差异归档为人工结论（有 NeedsReview 退出 1）\n\
@@ -2309,7 +2309,8 @@ mod tests {
         // 0.57.0：case 从 110 扩到 112（2 个覆盖 VEX FMA3 的 case）。
         // 0.58.0：case 扩到 113（+ vex_fma3_addsub 覆盖 VFMADDSUB/VFMSUBADD）。
         // 0.59.0：case 扩到 114（+ x87_fpu_subset 覆盖 x87 80 位栈/控制字/四则/转换）。
-        assert_eq!(pfbt.matches("\nCASE ").count(), 114);
+        // 0.60.0：case 扩到 115（+ x87_fpu_cmp 覆盖比较/条件码/FILD/FIST/FISTTP）。
+        assert_eq!(pfbt.matches("\nCASE ").count(), 115);
 
         let clean = cpu_diff_foreign_json(&pfbt, false, false, 256).expect("PFBT 往返必须可导入");
         assert!(clean.contains("\"diffs\":0,\"equal\":true,\"reports\":"));

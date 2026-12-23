@@ -674,6 +674,225 @@ pub(crate) fn fst64(v: u128, cw: u16) -> (u64, u16) {
     }
 }
 
+// ---------------------------------------------------------------- 比较 / 条件码 / 整数转换（0.60.0）
+
+/// 状态字条件码 C0/C2/C3（C1 见上）。
+pub(crate) const C0: u16 = 0x0100;
+pub(crate) const C2: u16 = 0x0400;
+pub(crate) const C3: u16 = 0x4000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmpKind {
+    Fcom,
+    Fucom,
+}
+
+/// 比较：返回应写入状态字的 C0/C2/C3 位（C1 恒 0）与 IE/DE 标志。
+/// 小于=C0、等于=C3、大于=0、无序=C3|C2|C0；FCOM 对任意 NaN 置 IE，FUCOM 仅 SNaN；
+/// unnormal 与 exp=7FFF j=0 按无效编码 → 无序 + IE；次正规参与 → DE。
+pub(crate) fn compare(a: u128, b: u128, kind: CmpKind) -> u16 {
+    let ca = classify(a);
+    let cb = classify(b);
+    if matches!(ca, Class::Unnormal | Class::Invalid)
+        || matches!(cb, Class::Unnormal | Class::Invalid)
+    {
+        return C3 | C2 | C0 | IE;
+    }
+    let nan = |c: Class| matches!(c, Class::Qnan | Class::Snan);
+    if nan(ca) || nan(cb) {
+        let ie = match kind {
+            CmpKind::Fcom => IE,
+            CmpKind::Fucom => {
+                if ca == Class::Snan || cb == Class::Snan {
+                    IE
+                } else {
+                    0
+                }
+            }
+        };
+        return C3 | C2 | C0 | ie;
+    }
+    let de = if ca == Class::Denorm || cb == Class::Denorm {
+        DE
+    } else {
+        0
+    };
+    let (sa, ea, ma) = parts(a);
+    let (sb, eb, mb) = parts(b);
+    // 次正规/伪次正规按 exp=1 的量级参与比较（值 = mant × 2^-16383）。
+    let ka = (((ea.max(1)) as u128) << 64) | (ma as u128);
+    let kb = (((eb.max(1)) as u128) << 64) | (mb as u128);
+    let rel = if (ca == Class::Zero && cb == Class::Zero) || (ka == kb && sa == sb) {
+        C3
+    } else if sa != sb {
+        if sa == 1 {
+            C0
+        } else {
+            0
+        }
+    } else if (ka < kb) != (sa == 1) {
+        C0
+    } else {
+        0
+    };
+    rel | de
+}
+
+/// FTST：ST(0) 与 +0.0 的 FCOM 语义比较。
+pub(crate) fn ftst(a: u128) -> u16 {
+    compare(a, pack80(0, 0, 0), CmpKind::Fcom)
+}
+
+/// FXAM 空栈编码（0101）。
+pub(crate) const FXAM_EMPTY: u16 = C3 | C0;
+
+/// FXAM：重写 C0..C3；C1 = 符号位（空栈为 0）；不置 IE/DE。
+pub(crate) fn fxam(a: u128) -> u16 {
+    let (s, _, _) = parts(a);
+    let code = match classify(a) {
+        Class::Zero => C3,
+        Class::Denorm => C3 | C2,
+        Class::Normal => C2,
+        Class::Inf => C2 | C0,
+        Class::Qnan | Class::Snan => C0,
+        Class::Unnormal | Class::Invalid => 0,
+    };
+    code | if s == 1 { C1 } else { 0 }
+}
+
+/// FCOMI/FUCOMI：返回 `(EFLAGS 位 CF/PF/ZF, 状态字 IE/DE 位)`。
+/// `quiet`=true 为 FCOMI/FCOMIP（对任意 NaN 置 IE），false 为 FUCOMI/FUCOMIP（仅 SNaN）。
+/// 大于全 0、小于 CF=1、等于 ZF=1、无序 CF|PF|ZF；不改 x87 的 C 位。
+pub(crate) fn comi(a: u128, b: u128, quiet: bool) -> (u16, u16) {
+    const CF: u16 = 0x1;
+    const PF: u16 = 0x4;
+    const ZF: u16 = 0x40;
+    let ca = classify(a);
+    let cb = classify(b);
+    let bad = matches!(ca, Class::Unnormal | Class::Invalid)
+        || matches!(cb, Class::Unnormal | Class::Invalid);
+    let nan = matches!(ca, Class::Qnan | Class::Snan) || matches!(cb, Class::Qnan | Class::Snan);
+    if bad || nan {
+        let ie = if bad || quiet || ca == Class::Snan || cb == Class::Snan {
+            IE
+        } else {
+            0
+        };
+        return (CF | PF | ZF, ie);
+    }
+    let de = if ca == Class::Denorm || cb == Class::Denorm {
+        DE
+    } else {
+        0
+    };
+    let r = compare(a, b, CmpKind::Fucom);
+    let ef = if r & C0 != 0 {
+        CF
+    } else if r & C3 != 0 {
+        ZF
+    } else {
+        0
+    };
+    (ef, de)
+}
+
+/// FILD：有符号整数 → 80 位精确值（只清 C1，不进本函数）。
+pub(crate) fn fild(v: i64) -> u128 {
+    if v == 0 {
+        return pack80(0, 0, 0);
+    }
+    let s = (v < 0) as u8;
+    let mag = v.unsigned_abs() as u128;
+    let k = 127 - mag.leading_zeros() as i64;
+    let sig = (mag << (63 - k as u32)) as u64;
+    pack80(s, (16383 + k) as u16, sig)
+}
+
+/// FIST/FISTP/FISTTP：80 位值 → 整数位模式与状态字标志（PE / IE / C1）。
+/// `bits` ∈ {16,32,64}；`truncate`=true 为 FISTTP（向零截断、忽略 RC）。
+/// 越界在舍入后判定：越界 → 整数 indefinite + IE（不置 PE、C1=0）。
+pub(crate) fn fist(a: u128, bits: u32, cw: u16, truncate: bool) -> (u64, u16) {
+    let ind: u64 = match bits {
+        16 => 0x8000,
+        32 => 0x8000_0000,
+        _ => 0x8000_0000_0000_0000,
+    };
+    match classify(a) {
+        Class::Zero => return (0, 0),
+        Class::Qnan | Class::Snan | Class::Inf | Class::Unnormal | Class::Invalid => {
+            return (ind, IE)
+        }
+        _ => {}
+    }
+    let (s, _, _) = parts(a);
+    let (_, sig, exp) = finite_sig_exp(a);
+    let rc = ((cw >> 10) & 3) as u8;
+    let mut q0: u128 = 0;
+    let mut cmp: u8 = 0; // 0 低于半位，1 恰好半位，2 高于半位
+    let inexact: bool;
+    if exp >= 0 {
+        if exp >= 65 {
+            return (ind, IE);
+        }
+        q0 = sig << (exp as u32);
+        inexact = false;
+    } else {
+        let sh = (-exp) as u32;
+        if sh <= 64 {
+            q0 = sig >> sh;
+            let rem = sig & ((1u128 << sh) - 1);
+            let half = 1u128 << (sh - 1);
+            inexact = rem != 0;
+            cmp = if rem > half {
+                2
+            } else if rem < half {
+                0
+            } else {
+                1
+            };
+        } else {
+            inexact = true;
+        }
+    }
+    let mut q = q0;
+    let mut up = false;
+    if inexact && !truncate {
+        let inc = match rc {
+            0 => cmp == 2 || (cmp == 1 && (q0 & 1) == 1),
+            1 => s == 1,
+            2 => s == 0,
+            _ => false,
+        };
+        if inc {
+            q = q0 + 1;
+            up = true;
+        }
+    }
+    let max_mag: u128 = 1u128 << (bits - 1);
+    let over = if s == 1 { q > max_mag } else { q >= max_mag };
+    if over {
+        return (ind, IE);
+    }
+    let mask: u64 = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let bitsval = if s == 1 {
+        ((q as i128).wrapping_neg() as u64) & mask
+    } else {
+        (q as u64) & mask
+    };
+    let mut fl = 0u16;
+    if inexact {
+        fl |= PE;
+        if up {
+            fl |= C1;
+        }
+    }
+    (bitsval, fl)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +924,58 @@ mod tests {
         assert_eq!(r, (0x3FFD_AAAA_AAAA_AAAA_AAAB, PE | C1));
         let r = arith(ArithOp::Fdiv, one, three, 0x007F);
         assert_eq!(r, (0x3FFD_AAAA_AB00_0000_0000, PE | C1));
+    }
+
+    #[test]
+    fn cmp_and_fxam_anchors() {
+        let one = pack80(0, 0x3FFF, MANT_J);
+        let two = pack80(0, 0x4000, MANT_J);
+        let qnan = pack80(0, 0x7FFF, 0xC000_0000_0000_0001);
+        let snan = pack80(0, 0x7FFF, 0x8000_0000_0000_0001);
+        let den = pack80(0, 0, 1);
+        let unnorm = pack80(0, 7, 0x4000_0000_0000_0000);
+        assert_eq!(compare(two, one, CmpKind::Fcom), 0);
+        assert_eq!(compare(one, two, CmpKind::Fcom), C0);
+        assert_eq!(compare(one, one, CmpKind::Fcom), C3);
+        assert_eq!(compare(qnan, one, CmpKind::Fcom), C3 | C2 | C0 | IE);
+        assert_eq!(compare(qnan, one, CmpKind::Fucom), C3 | C2 | C0);
+        assert_eq!(compare(snan, one, CmpKind::Fucom), C3 | C2 | C0 | IE);
+        assert_eq!(compare(unnorm, one, CmpKind::Fucom), C3 | C2 | C0 | IE);
+        assert_eq!(compare(den, one, CmpKind::Fcom), C0 | DE);
+        assert_eq!(compare(pack80(0, 0, 0), pack80(1, 0, 0), CmpKind::Fcom), C3);
+        assert_eq!(ftst(one), 0);
+        assert_eq!(fxam(one), C2);
+        assert_eq!(fxam(pack80(1, 0, 0)), C3 | C1);
+        assert_eq!(fxam(unnorm), 0);
+        assert_eq!(FXAM_EMPTY, C3 | C0);
+        assert_eq!(comi(one, two, true), (0x1, 0));
+        assert_eq!(comi(one, one, true), (0x40, 0));
+        assert_eq!(comi(two, one, true), (0, 0));
+        assert_eq!(comi(qnan, one, true), (0x45, IE));
+        assert_eq!(comi(qnan, one, false), (0x45, 0));
+    }
+
+    #[test]
+    fn fild_fist_anchors() {
+        let qnan = pack80(0, 0x7FFF, 0xC000_0000_0000_0001);
+        let den = pack80(0, 0, 1);
+        assert_eq!(fild(0), pack80(0, 0, 0));
+        assert_eq!(fild(-1), pack80(1, 0x3FFF, MANT_J));
+        assert_eq!(fild(1), pack80(0, 0x3FFF, MANT_J));
+        assert_eq!(fild(i64::MIN), pack80(1, 0x403E, MANT_J));
+        // 2.5 / 3.5 / -2.5（RNE 与定向舍入）
+        let f25 = pack80(0, 0x4000, 0xA000_0000_0000_0000);
+        let f35 = pack80(0, 0x4000, 0xE000_0000_0000_0000);
+        let n25 = pack80(1, 0x4000, 0xA000_0000_0000_0000);
+        assert_eq!(fist(f25, 32, DEFAULT_CW, false), (2, PE));
+        assert_eq!(fist(f35, 32, DEFAULT_CW, false), (4, PE | C1));
+        assert_eq!(fist(f25, 32, DEFAULT_CW | (2 << 10), false), (3, PE | C1));
+        assert_eq!(
+            fist(n25, 32, DEFAULT_CW | (1 << 10), false),
+            (0xFFFF_FFFD, PE | C1)
+        );
+        assert_eq!(fist(qnan, 32, DEFAULT_CW, false), (0x8000_0000, IE));
+        assert_eq!(fist(den, 32, DEFAULT_CW, false), (0, PE));
+        assert_eq!(fist(f25, 32, DEFAULT_CW, true), (2, PE));
     }
 }

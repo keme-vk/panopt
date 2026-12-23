@@ -150,3 +150,10 @@ ADR 0056 把 x87 列为下一个落地点：**先做「四则 + 加载/存储 + 
 - `panopt cpu-diff` `cases:114 diffs:0 equal:true`；`--inject` `equal:false`；
   `--foreign`（Unicorn 桥）110/110 语义档相等、`--classify` 3990 KnownNoise / `accepted:true`。
 - `panopt release --verify` → `ok:true`、`golden_digest=0x34c07b816b4d3943`。
+
+## 0.60.0 注记（2026-12-24）
+
+- 本 ADR「后果」列的后续项 **x87 比较/条件码 + 整数转换** 已按序落地（0.60.0，ADR 0060）；
+  x87 仍未做的只剩超越函数与控制指令（FCHS/FABS/FSQRT/FRNDINT/FSCALE/FPREM/FLD1/FLDPI 等）与 `DE` 内存 m16 算术。
+- 本 ADR 的各条语义未被改写；FVECT5 5331 行与 `float_vectors_x87` 9 条保持原样，FVECT6 新增 6483 行（ADR 0060）。
+- 下一阶段按 ADR 0056：AVX 最后。
