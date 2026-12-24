@@ -4637,11 +4637,11 @@ fn vex_fma3_invalid_zero_times_inf_gives_qnan() {
 
 #[test]
 fn vex_fma3_rejects_unsupported_vex_forms() {
-    // L=1（256 位）→ Fault，且进 unsupported 报表
-    let code = [0xC4, 0xE2, 0x6D, 0x98, 0xC1, 0xF4]; // L=1 byte2=0x6D
+    // 0.63.0：L=1 的打包 FMA3（256 位 YMM）已支持；**标量形态 + L=1 仍 #UD** → Fault + 报表
+    let code = [0xC4, 0xE2, 0x6D, 0x99, 0xC1, 0xF4]; // 0x99 标量 + L=1
     let (c, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "L=1 必须 Fault");
-    assert!(c.unsupported_opcodes.contains(&0x0f98), "未实现 VEX 进报表");
+    assert!(matches!(s, Step::Fault(_)), "标量 FMA3 + L=1 必须 Fault");
+    assert!(c.unsupported_opcodes.contains(&0x0f99), "未实现 VEX 进报表");
     // 非 FMA 的 0F38 opcode（未实现的 VEX.0F38 0x08 = VPERMILPS 家族）→ Fault + 报表
     let code = [0xC4, 0xE2, 0x69, 0x08, 0xC1, 0xF4];
     let (c, _, s) = run(&code);
@@ -4656,14 +4656,21 @@ fn vex_fma3_rejects_unsupported_vex_forms() {
     let code = [0x66, 0xC4, 0xE2, 0x69, 0x98, 0xC1, 0xF4];
     let (_, _, s) = run(&code);
     assert!(matches!(s, Step::Fault(_)), "VEX 前 66 前缀必须 Fault");
-    // 0x96 的 L=1（256 位）仍 Fault（0.58.0 只做 128 位 XMM 形态）
+    // 0x96 的 L=1（VFMADDSUB 256 位）0.63.0 起可执行（不再 Fault）：
+    // 1×1 偶减/奇加 2 → [-1, 3, -1, 3, ...]
     let code = [0xC4, 0xE2, 0x6D, 0x96, 0xC1, 0xF4];
-    let (c, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "VFMADDSUB L=1 未实现");
-    assert!(
-        c.unsupported_opcodes.contains(&0x0f96),
-        "L=1 VFMADDSUB 进报表"
-    );
+    let bcast = |v: f32| -> u128 {
+        let l = v.to_bits() as u128;
+        l | (l << 32) | (l << 64) | (l << 96)
+    };
+    let (c, _, s) = run_with(&code, |c_, _| {
+        c_.xmm[0] = bcast(1.0); // dst（4 lane 同值）
+        c_.xmm[1] = bcast(1.0); // rm
+        c_.xmm[2] = bcast(2.0); // vvvv（vvvv=2 → 第三操作数在 xmm2）
+    });
+    assert_eq!(s, Step::Halt, "L=1 VFMADDSUB 自 0.63.0 起执行");
+    assert_eq!(c.xmm[0] as u32, (-1.0f32).to_bits(), "132 偶 lane 减");
+    assert_eq!((c.xmm[0] >> 32) as u32, 3.0f32.to_bits(), "132 奇 lane 加");
 }
 
 #[test]

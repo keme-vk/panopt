@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.62.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.63.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -44,6 +44,51 @@
 > C ABI / `PanoptResult` / 事件 schema 布局零变化，ABI 不跟随 crate 版本递增
 > （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0057 / 0058 / 0059 / 0060 / 0061）。
 
+
+## [0.63.0] · 2026-12-25 · FMA3 YMM（VEX.256 打包）+ FVECT8 期望值表
+
+### 1. 指令（FMA3 的 256 位形态，ADR 0063）
+
+- `exec_vex` 不再对 FMA3 的 `L=1` 一刀切 Fault；`exec_vex_fma3_parsed` 支持打包形态的 YMM（VEX.256）：
+  dst/vvvv 读 `(xmm, ymm_hi)`、rm 走 32 字节 `read_ymm`（寄存器/内存，不要求对齐），低/高两半各调一次
+  纯函数 `fma_packed_128`（0.57.0/0.58.0 的 128 位行为逐字不变，只是把 lane 循环抽出复用）。
+- 覆盖 36 个打包形态：`VFMADD/VFMSUB/VFNMADD/VFNMSUB/VFMADDSUB/VFMSUBADD` × 132/213/231 × PS/PD（W=0/1）。
+- **标量形态 + L=1 是 #UD**（SDM：标量 VEX 指令要求 L=0）→ 显式 Fault + `unsupported_opcodes` 记 `0x0f00|op`，
+  且在触碰任何内存/寄存器之前拒绝（fail-closed）。
+- 语义口径不变（0.57.0/0.58.0 已定稿）：单舍入 RNE（纯整数 FMA 内核）、NaN 按语义操作数 (a→b→c) 取第一个并 quiet、
+  0×inf / inf−inf → x86 负 indefinite、VFMADDSUB 偶 lane 减/奇 lane 加、VFMSUBADD 反之。
+
+### 2. 期望值表 PANOPT-FVECT8
+
+- 新增 `differential/float_vectors_fma256.py` → `differential/float_vectors_fma256.json`：**2016 行**
+  （36 形态 × 56 向量 = 34 条步长旋转 + 9 条特殊 + 13 条全非 NaN 旋转），行 `op|a|b|c|expect` 各 64 hex
+  （256 位 = 8×f32 / 4×f64 小端 lane），digest `0x2fb2bfd835decafd`；期望值复用 FVECT3 的 Python `fractions`
+  精确有理数单舍入 + SDM NaN/无效规则，逐 lane 独立算。
+- 宿主 libm `fma/fmaf` 交叉验证：`--host-probe` checked **497** / bad 0（其余含 NaN 的行由真机复核）。
+- **真机复核**：gcc `-mfma` 汇编（独立 .s：`dst=ymm0 / rm=ymm1 / vvvv=ymm2`，编码与解释器逐字节相同）对
+  **2016/2016 行**逐字节一致。注意：**不能拿 intrinsics 直调当准** —— 编译器可自行改选 132/213/231 编码
+  （数学等价但 NaN 符号/优先级随编码而变），本沙箱实测会给出 8 处假失配。
+- 新增 `crates/panopt-cpu/tests/float_vectors_fma256.rs` 6 条：schema/digest/锚点（fmsub 符号、零符号、0×inf、
+  sNaN→qNaN、max×max 溢出）、全量 2016 行驱动（并验源寄存器两半不被踩）、标量+L=1 Fault 与报表、
+  内存操作数 32 字节读（两半取不同值）、跨页 32 字节读 Fault、in-place（dst=rm=vvvv）。
+
+### 3. 差分与 CI
+
+- 差分 case 119→**120**（`fma3_ymm_packed`，新 `FMA256_DATA` 512 字节 = 6 个输入块 + 3 个输出块：
+  `vfmadd132ps` A*B+C、`vfmaddsub213pd` E*D±E、`vfmadd132ps`（vvvv=SNaN → quiet）+ `vzeroall`）；
+  `CASES` 120、`panopt.rs` 断言 120 与 usage 文案；d44 两条（篡改 `ymm_hi[0]` 必抓 / 三个输出块 u128 锚点）；
+  `differential::` 67→**69**；`cpu-diff --verbose` `cases:120 steps:1133 diffs:0 equal:true`。
+- Unicorn 2.1.4 对 VEX FMA3 报 `UC_ERR_INSN_INVALID` → 桥白名单 9→**10**（+ `fma3_ymm_packed`），
+  stderr `skipped 10 unicorn-unsupported`；真后端差分仍 **110/110** 语义档相等（120−10=110）、
+  严格档 3990 全 KnownNoise；CI Gate 3h 增 `! grep '^CASE fma3_ymm_packed'`、skipped 10 文案与注释 0.63.0 段。
+- `opcode_coverage` 仍 **210**（旧负例「L=1 一律 Fault」更新为「标量+L=1 Fault、打包 L=1 可执行」）；全量 748→**756**。
+
+### 4. 边界（如实登记）
+
+- WP3.7 整体未达成：AVX 仍为 VEX.128 + VEX.256 子集（AVX2 专属 256 位整数 / gather / permil / test / broadcast /
+  extract 未做）、FMA3 仅有 XMM 与 YMM 的打包形态（无标量 YMM，EVEX/AVX-512 未做）、x87 仍为子集；
+  M3 3/8；AC-11 ⚠️；**FMA3 / x87 / AVX 无 Unicorn 真后端**（FVECT3/FVECT4/FVECT8 独立期望值源）。
+- 无新增 `REG-NNN`（0.63.0 未发现实现缺陷；FVECT8 与真机同编码汇编 2016/2016 一致，含 NaN 符号与优先级边界）。
 
 ## [0.62.0] · 2026-12-25 · AVX VEX.256（YMM 高半读写）
 

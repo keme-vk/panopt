@@ -2062,7 +2062,7 @@ impl Cpu {
         ))
     }
 
-    /// 0.61.0 / 0.62.0 / WP3.7：VEX 前缀统一入口（`C5`/`C4`）。
+    /// 0.61.0 / 0.62.0 / 0.63.0 / WP3.7：VEX 前缀统一入口（`C5`/`C4`）。
     ///
     /// 语义要点：
     /// - legacy 前缀（REX/66/F2/F3）与 VEX 同现 → #UD（Fault，不进报表）；
@@ -2070,7 +2070,7 @@ impl Cpu {
     ///   `ymm_hi` 被真实读写；`L=1` 不再一律 Fault）；
     /// - map=0F38（2）且 opcode 落在 FMA3 区间（0x96..0xBF，pp=66）→
     ///   `exec_vex_fma3_parsed`（0.57.0/0.58.0 行为不变，改为复用已解析前缀；
-    ///   **仅 L=0**：FMA3 的 YMM 形态（L=1）0.62.0 仍拒绝）；
+    ///   0.63.0 起打包形态的 `L=1`（YMM）也支持，标量形态 `L=1` 仍 Fault）；
     /// - 其余 0F / 0F38 形态 → `exec_vex_avx`（0.61.0 128 位子集 + 0.62.0 256 位扩展）。
     fn exec_vex(&mut self, op: u8, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
         let (vex, op2) = match self.parse_vex(op, c) {
@@ -2081,27 +2081,28 @@ impl Cpu {
         // legacy 路径不读它（legacy 没有第三源），所以不污染既有 SSE 语义。
         self.vex_vvvv = vex.vvvv;
         if vex.map == 2 && vex.pp == 1 && (0x96..=0xbf).contains(&op2) {
-            if vex.l {
-                self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
-                return Exec::Fault(format!("VEX 256 位 FMA3 形态未实现（pp=66 op={op2:02X}）"));
-            }
             return self.exec_vex_fma3_parsed(vex, op2, c, mem, start);
         }
         self.exec_vex_avx(vex, op2, c, mem, start)
     }
 
-    /// 0.57.0 / 0.58.0 / WP3.7：VEX 前缀 + FMA3（128 位 XMM 形态）。
+    /// 0.57.0 / 0.58.0 / 0.63.0 / WP3.7：VEX 前缀 + FMA3（XMM 与 YMM 形态）。
     ///
     /// 编码（Intel SDM §2.3.5）：
     /// - `C5 [R vvvv L pp]`：2 字节；隐含 0F map，W=0，X/B=1（=0 反转后）。
     /// - `C4 [R X B mmmmm] [W vvvv L pp]`：3 字节；byte1 的 mmmmm 选 map。
     ///
-    /// 本子集接受的唯一形态：map=0F38（mmmmm=2）、pp=66（pp=1）、L=0（128 位）、
-    /// W ∈ {0,1}，且 opcode ∈ {0x96..0x9F}（高 nibble 9/A/B = 132/213/231）：
+    /// 本子集接受的唯一形态：map=0F38（mmmmm=2）、pp=66（pp=1）、W ∈ {0,1}，
+    /// 且 opcode ∈ {0x96..0x9F}（高 nibble 9/A/B = 132/213/231）：
     /// - 低 nibble 6 = `VFMADDSUB`、7 = `VFMSUBADD`（仅打包 PS/PD，0.58.0）；
     /// - 低 nibble 8..F = `VFMADD/VFMSUB/VFNMADD/VFNMSUB` 的打包（偶）/标量（奇）形态。
     ///
-    /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）或 L=1（256 位 YMM）→ Fault，
+    /// 0.62.0 之前 `L=1` 一律拒绝；0.63.0 起打包形态的 `L=1`（256 位 YMM）可用：
+    /// 读 dst / vvvv 的 `(xmm, ymm_hi)`、rm 按 32 字节 `read_ymm`，两半各自调用纯函数
+    /// `fma_packed_128`。**标量形态 + L=1 是 #UD**（SDM：标量 VEX 指令要求 L=0）→
+    /// 显式 Fault + `unsupported_opcodes`。
+    ///
+    /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）→ Fault，
     /// 写 `unsupported_opcodes` 里用 `0x0f38xx` 编码（沿用 0F38 的报表编号，避免新编号体系）。
     fn exec_vex_fma3_parsed(
         &mut self,
@@ -2118,7 +2119,6 @@ impl Cpu {
         // 8..F 才是「偶打包 / 奇标量」的 VFMADD 等四运算组。
         let low = op2 & 0x0f;
         let is_addsub = matches!(low, 0x6 | 0x7);
-        let is_subadd = low == 0x7;
         let (reg, rm) = match self.modrm(c, rex) {
             Some(v) => v,
             None => return Exec::Fault("VEX FMA ModRM 截断".into()),
@@ -2129,12 +2129,43 @@ impl Cpu {
         let is_sd = w; // W=1 → 双精度
                        // 打包/标量：addsub 组（6/7）恒打包；其余组偶数 opcode 打包、奇数标量。
         let is_scalar = !is_addsub && (op2 & 1) == 1;
-        // 第二源（rm）：标量读低 32/64（可来自内存），打包读完整 128 位
+        // 0.63.0：标量 FMA3 只允许 L=0（SDM：标量 VEX 指令 L=1 → #UD）；
+        // 在触碰任何内存/寄存器之前显式 Fault + 报表留痕。
+        if is_scalar && vex.l {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return Exec::Fault(format!(
+                "VEX FMA3 标量形态 L=1 非法（SDM #UD，op={op2:02X}）"
+            ));
+        }
+        // 第二源（rm）：标量读低 32/64（可来自内存），打包读完整 128/256 位
         let src2: u128 = if is_scalar {
             match self.read_scalar_fp(mem, &rm, rip_next, if is_sd { 64 } else { 32 }) {
                 Ok(v) => v as u128,
                 Err(e) => return Exec::Fault(e),
             }
+        } else if vex.l {
+            // 0.63.0：256 位打包形态——两半各自独立算（每半复用 `fma_packed_128`），
+            // 读 dst / vvvv 的 (xmm, ymm_hi)，rm 按 32 字节 `read_ymm`（可内存，不要求对齐）。
+            let s2 = match self.read_ymm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let order = match op2 >> 4 {
+                0x9 => 0u8,
+                0xa => 1u8,
+                0xb => 2u8,
+                _ => return Exec::Fault(format!("VEX FMA order {op2:02X} 非法")),
+            };
+            let d = (self.xmm[dst], self.ymm_hi[dst]);
+            let s1 = (self.xmm[src1], self.ymm_hi[src1]);
+            let (alo, blo, clo, ahi, bhi, chi) = match order {
+                0 => (d.0, s2.0, s1.0, d.1, s2.1, s1.1),
+                1 => (s1.0, d.0, s2.0, s1.1, d.1, s2.1),
+                _ => (s1.0, s2.0, d.0, s1.1, s2.1, d.1),
+            };
+            self.xmm[dst] = fma_packed_128(op2, alo, blo, clo, is_sd);
+            self.ymm_hi[dst] = fma_packed_128(op2, ahi, bhi, chi, is_sd);
+            return Exec::Normal;
         } else {
             match self.read_xmm(mem, &rm, rip_next) {
                 Ok(v) => v,
@@ -2150,13 +2181,6 @@ impl Cpu {
             0xb => 2u8,
             _ => return Exec::Fault(format!("VEX FMA order {op2:02X} 非法")),
         };
-        // kind：op2 的 bit2..1（9→ADD, B→SUB, D→NMADD, F→NMSUB）
-        let kind = match (op2 >> 1) & 3 {
-            0 => FmaKind::Add,
-            1 => FmaKind::Sub,
-            2 => FmaKind::NmAdd,
-            _ => FmaKind::NmSub,
-        };
         // 操作数排列（132/213/231 把 (a,b,c) 换位置，但 OPR 顺序（dst→vvvv→rm）不换）：
         //   132: a=dst, b=src2, c=src1
         //   213: a=src1, b=dst, c=src2
@@ -2167,6 +2191,13 @@ impl Cpu {
             _ => (src1_val, src2, dst_val),
         };
         if is_scalar {
+            // kind：op2 的 bit2..1（9→ADD, B→SUB, D→NMADD, F→NMSUB）
+            let kind = match (op2 >> 1) & 3 {
+                0 => FmaKind::Add,
+                1 => FmaKind::Sub,
+                2 => FmaKind::NmAdd,
+                _ => FmaKind::NmSub,
+            };
             let bits: u32 = if is_sd { 64 } else { 32 };
             let av = a as u64;
             let bv = b as u64;
@@ -2204,54 +2235,8 @@ impl Cpu {
             };
             return Exec::Normal;
         }
-        // 打包（PS/PD）：lane 各自算 + NaN 收口
-        let lbits: u32 = if is_sd { 64 } else { 32 };
-        let nlanes = if is_sd { 2 } else { 4 };
-        let mask: u128 = if is_sd { u64::MAX as u128 } else { 0xffff_ffff };
-        let mut out: u128 = 0;
-        for lane in 0..nlanes {
-            let sh = lane * lbits;
-            let av = ((a >> sh) & mask) as u64;
-            let bv = ((b >> sh) & mask) as u64;
-            let cv = ((cval >> sh) & mask) as u64;
-            let mut picked: Option<u64> = None;
-            for v128 in [a, b, cval] {
-                let v = ((v128 >> sh) & mask) as u64;
-                let nan = if is_sd {
-                    (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
-                } else {
-                    ((v as u32) & 0x7fff_ffff) > 0x7f80_0000
-                };
-                if nan {
-                    picked = Some(if is_sd {
-                        v | 0x0008_0000_0000_0000
-                    } else {
-                        ((v as u32) | 0x0040_0000) as u64
-                    });
-                    break;
-                }
-            }
-            // 0.58.0 真机探针：VFMADDSUB 偶 lane 减 / 奇 lane 加；VFMSUBADD 相反。
-            let lane_kind = if is_addsub {
-                let even = (lane & 1) == 0;
-                if even != is_subadd {
-                    FmaKind::Sub
-                } else {
-                    FmaKind::Add
-                }
-            } else {
-                kind
-            };
-            let r = if let Some(q) = picked {
-                q
-            } else if is_sd {
-                fma_apply64(lane_kind, av, bv, cv)
-            } else {
-                fma_apply32(lane_kind, av as u32, bv as u32, cv as u32) as u64
-            };
-            out |= ((r as u128) & mask) << sh;
-        }
-        self.xmm[dst] = out;
+        // 打包（PS/PD）128 位：交给纯函数 `fma_packed_128`（与 256 位两半共用同一实现）。
+        self.xmm[dst] = fma_packed_128(op2, a, b, cval, is_sd);
         Exec::Normal
     }
 
@@ -8588,6 +8573,72 @@ fn fma_apply32(kind: FmaKind, a: u32, b: u32, c: u32) -> u32 {
         FmaKind::NmAdd => fma_f32_finite(a ^ neg, b, c),
         FmaKind::NmSub => fma_f32_finite(a ^ neg, b, c ^ neg),
     }
+}
+
+/// 0.63.0：打包 FMA3 的 128 位单半求值（0.57.0/0.58.0 行为不变，抽成纯函数供
+/// 256 位形态对低/高两半各调一次，避免两份 lane 循环漂移）。
+///
+/// 语义：结果 lane = a×b ± c（按 `op2` 的低 nibble 定 kind；6/7 为 addsub/subadd，
+/// 偶 lane 减/奇 lane 加由调用方传入的 128 位半内 lane 编号 0..3/0..1 决定——256 位
+/// 每半的起点 lane 都是偶数，所以半内奇偶与全局一致）；NaN 按 (a,b,c) 顺序取第一个
+/// 并 quiet（REG-015）；0×inf / inf−inf → x86 负 indefinite（REG-016）。
+fn fma_packed_128(op2: u8, a: u128, b: u128, c: u128, is_sd: bool) -> u128 {
+    let low = op2 & 0x0f;
+    let is_addsub = matches!(low, 0x6 | 0x7);
+    let is_subadd = low == 0x7;
+    let kind = match (op2 >> 1) & 3 {
+        0 => FmaKind::Add,
+        1 => FmaKind::Sub,
+        2 => FmaKind::NmAdd,
+        _ => FmaKind::NmSub,
+    };
+    let lbits: u32 = if is_sd { 64 } else { 32 };
+    let nlanes = if is_sd { 2 } else { 4 };
+    let mask: u128 = if is_sd { u64::MAX as u128 } else { 0xffff_ffff };
+    let mut out: u128 = 0;
+    for lane in 0..nlanes {
+        let sh = lane * lbits;
+        let av = ((a >> sh) & mask) as u64;
+        let bv = ((b >> sh) & mask) as u64;
+        let cv = ((c >> sh) & mask) as u64;
+        let mut picked: Option<u64> = None;
+        for v128 in [a, b, c] {
+            let v = ((v128 >> sh) & mask) as u64;
+            let nan = if is_sd {
+                (v & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000
+            } else {
+                ((v as u32) & 0x7fff_ffff) > 0x7f80_0000
+            };
+            if nan {
+                picked = Some(if is_sd {
+                    v | 0x0008_0000_0000_0000
+                } else {
+                    ((v as u32) | 0x0040_0000) as u64
+                });
+                break;
+            }
+        }
+        // 0.58.0 真机探针：VFMADDSUB 偶 lane 减 / 奇 lane 加；VFMSUBADD 相反。
+        let lane_kind = if is_addsub {
+            let even = (lane & 1) == 0;
+            if even != is_subadd {
+                FmaKind::Sub
+            } else {
+                FmaKind::Add
+            }
+        } else {
+            kind
+        };
+        let r = if let Some(q) = picked {
+            q
+        } else if is_sd {
+            fma_apply64(lane_kind, av, bv, cv)
+        } else {
+            fma_apply32(lane_kind, av as u32, bv as u32, cv as u32) as u64
+        };
+        out |= ((r as u128) & mask) << sh;
+    }
+    out
 }
 
 #[cfg(test)]

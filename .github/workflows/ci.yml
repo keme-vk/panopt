@@ -132,20 +132,25 @@ jobs:
           # 0.62.0：Unicorn 2.1.4 的 reg_read(YMMn) 返回 256 位垃圾/未定义高位（实测
           # sse2_pshufb 的 ymm_hi[0] 读出堆地址），VEX.128 清零 YMM 高半的语义读不出来，
           # avx_vex256_fp（VEX.256）也不能作 Unicorn 真后端差分。
+          # 0.63.0：fma3_ymm_packed（VEX.256 的 VFMADD132PS / VFMADDSUB213PD）同属
+          # VEX FMA3 → Unicorn 报 UC_ERR_INSN_INVALID，跳过；正确性由 PANOPT-FVECT8
+          # 2016 行表 + 真机同编码汇编（dst=ymm0/rm=ymm1/vvvv=ymm2）逐行复核保证。
           # 桥接脚本显式跳过 vex_fma3_scalar / vex_fma3_packed / vex_fma3_addsub /
           # x87_fpu_subset / x87_fpu_cmp / avx_vex128_fp / avx_vex128_int / avx_vex128_convert /
-          # avx_vex256_fp 九个 case（白名单，stderr 打出 skipped），因此真后端差分仍是 110 case 全相等；
-          # FMA3 的正确性由 FVECT3/FVECT4 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
+          # avx_vex256_fp / fma3_ymm_packed 十个 case（白名单，stderr 打出 skipped），
+          # 因此真后端差分仍是 110 case 全相等；
+          # FMA3 的正确性由 FVECT3/FVECT4/FVECT8 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
           # 5331 行表 + FVECT6 6483 行表（Python 独立复算 + 真机 x87 探针逐行一致）与
           # float_vectors_x87* 测试、AVX 的正确性由 FVECT7 期望值表 + float_vectors_avx 测试
-          # 保证（ADR 0057 / 0058 / 0059 / 0060 / 0061 / 0062：FMA3 / x87 / AVX 无 Unicorn 真后端）。
+          # 保证（ADR 0057 / 0058 / 0059 / 0060 / 0061 / 0062 / 0063：FMA3 / x87 / AVX 无 Unicorn 真后端）。
           test -f ./unicorn.pfbt
           ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_cmp' ./unicorn.pfbt
           ! grep -q '^CASE avx_vex128_' ./unicorn.pfbt
           ! grep -q '^CASE avx_vex256_fp' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 9 unicorn-unsupported: avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
+          ! grep -q '^CASE fma3_ymm_packed' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 10 unicorn-unsupported: avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
