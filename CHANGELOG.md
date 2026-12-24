@@ -51,7 +51,7 @@
 
 - **不再一刀切拒绝 L=1**：`exec_vex` 去掉「L=1 一律 Fault」；FMA3（map=2, pp=66, 0x96..=0xBF）的 L=1
   形态仍 Fault + `unsupported_opcodes`；其余进 `exec_vex_avx` → `exec_vex_0f` 开头 `if vex.l` 转
-  `exec_vex_0f_256`（新）。`vex_hi` 语义：YMM =（低 128 = `xmm[i]`，高 128 = `ymm_hi[i]`）两个 u128，
+  `exec_vex_0f_256`（新）。YMM 语义：YMM =（低 128 = `xmm[i]`，高 128 = `ymm_hi[i]`）两个 u128，
   不引入 u256 新类型。
 - **0F map 256 位形态**：`VZEROALL`（`C5 FC 77`，清 `xmm` 与 `ymm_hi` 两组 16 个）；
   `VMOVDQU/DQA/APS/UPS`（6F/7F、28/29，整 256 位搬移，`read_ymm`/`write_ymm` 读 32 字节含 RipRel）；
@@ -60,7 +60,7 @@
   `VPSHUFD/PSHUFHW/PSHUFLW`（70，pp=66/F3/F2）；`VSHUFPS/PD`（C6）；其余 → `exec_vex_int_op_256`。
 - **0F38 map**：`VPSHUFB ymm`（pp=66, 0x00, L=1）——每 128 位半独立查自己半的表。
 - **整数 256 位（前缀 66 的整数 XMM 全部）**：`exec_vex_int_op_256` 与纯值函数 `vex_int_eval_128`
-  （覆盖 0.61.0 的约 66 个整数 opcode：饱和加減、加减、位逻辑、乘/平均、归约、极值/比较、寄存器计数移位、
+  （覆盖 0.61.0 的约 66 个整数 opcode：饱和加减、加减、位逻辑、乘/平均、归约、极值/比较、寄存器计数移位、
   PACK/UNPACK）；`exec_vex_imm_shift_256`（71/72/73 每半独立，借 128 位 body 临时写 0 号寄存器后读回）。
 - 未实现的 256 位 opcode：`unsupported_opcodes.insert(0x0f00 | op)` + Fault。
 - **修复 0.62.0 内两处自发现缺陷**：
