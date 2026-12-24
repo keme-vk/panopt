@@ -525,6 +525,35 @@ const AVX_DATA: &[u8] = &[
     0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
 ];
 
+/// 0.62.0 / WP3.7：VEX.256（YMM）差分数据：512 字节，输入 4 块 × 32 字节 + 输出 6 块 × 32 字节。
+///
+/// - 0x000 A f32[8] = 1,2,3,4,5,6,7,8
+/// - 0x020 B f32[8] = 10,20,30,40,50,60,70,80
+/// - 0x040 P u32[8] = 0xFF00FF00 × 8（vpsllw 输入）
+/// - 0x060 Q u32[8] = 0x0FF00FF0 × 8（vandnps 输入）
+/// - 0x080 vaddps 结果；0x0A0 vsubps；0x0C0 vminps；0x0E0 vmaxps；0x100 vpsllw；0x120 vandnps
+const AVX256_DATA: &[u8] = &[
+    // 0x000 A
+    0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x40,
+    0x00, 0x00, 0xA0, 0x40, 0x00, 0x00, 0xC0, 0x40, 0x00, 0x00, 0xE0, 0x40, 0x00, 0x00, 0x00, 0x41,
+    // 0x020 B
+    0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0xA0, 0x41, 0x00, 0x00, 0xF0, 0x41, 0x00, 0x00, 0x20, 0x42,
+    0x00, 0x00, 0x48, 0x42, 0x00, 0x00, 0x70, 0x42, 0x00, 0x00, 0x8C, 0x42, 0x00, 0x00, 0xA0, 0x42,
+    // 0x040 P = 0xFF00FF00 × 8
+    0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF,
+    0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF,
+    // 0x060 Q = 0x0FF00FF0 × 8
+    0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F,
+    0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F,
+    // 0x080..0x140 输出区，初值全 0（6 × 32 字节）
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 static CASES: &[ProgramCase] = &[
     case("nop_halt", &[0x90, 0x90, 0xF4], &[], NO_REGS),
     case(
@@ -1938,6 +1967,42 @@ static CASES: &[ProgramCase] = &[
             0xF4,
         ],
         AVX_DATA,
+        NO_REGS,
+    ),
+    // ---- 0.62.0 / WP3.7：AVX VEX.256（YMM 高半读写）----
+    // 用 AVX256_DATA：0x000 A[8]f32=1..8、0x020 B[8]f32=10..80、0x040 P=0xFF00FF00×8、
+    // 0x060 Q=0x0FF00FF0×8；输出 0x080 vaddps、0x0A0 vsubps、0x0C0 vminps、0x0E0 vmaxps、
+    // 0x100 vpsllw、0x120 vandnps。每块 32 字节，互不重叠（写后不踩后续输入）。
+    case(
+        "avx_vex256_fp",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            0xC5, 0xFE, 0x6F, 0x02, // vmovdqu ymm0,[rdx]        A（0x000）
+            0xC5, 0xFE, 0x6F, 0x4A, 0x20, // vmovdqu ymm1,[rdx+0x20]   B
+            // vaddps ymm2, ymm0, ymm1 = 11..88 → [rdx+0x80]
+            0xC5, 0xFC, 0x58, 0xD1, // vaddps ymm2,ymm0,ymm1
+            0xC5, 0xFE, 0x7F, 0x92, 0x80, 0x00, 0x00, 0x00, // vmovdqu [rdx+0x80],ymm2
+            // vsubps ymm3, ymm0, ymm1 = -9..-72 → [rdx+0xA0]
+            0xC5, 0xFC, 0x5C, 0xD9, // vsubps ymm3,ymm0,ymm1
+            0xC5, 0xFE, 0x7F, 0x9A, 0xA0, 0x00, 0x00, 0x00, // vmovdqu [rdx+0xA0],ymm3
+            // vminps ymm4, ymm0, ymm1 = 1..8 → [rdx+0xC0]
+            0xC5, 0xFC, 0x5D, 0xE1, // vminps ymm4,ymm0,ymm1
+            0xC5, 0xFE, 0x7F, 0xA2, 0xC0, 0x00, 0x00, 0x00, // vmovdqu [rdx+0xC0],ymm4
+            // vmaxps ymm5, ymm0, ymm1 = 10..80 → [rdx+0xE0]
+            0xC5, 0xFC, 0x5F, 0xE9, // vmaxps ymm5,ymm0,ymm1
+            0xC5, 0xFE, 0x7F, 0xAA, 0xE0, 0x00, 0x00, 0x00, // vmovdqu [rdx+0xE0],ymm5
+            // vpsllw ymm6, ymm6, 4（输入 P=0xFF00FF00×8）→ [rdx+0x100]
+            0xC5, 0xFE, 0x6F, 0x72, 0x40, // vmovdqu ymm6,[rdx+0x40]
+            0xC5, 0xCD, 0x71, 0xF6, 0x04, // vpsllw ymm6,ymm6,4
+            0xC5, 0xFE, 0x7F, 0xB2, 0x00, 0x01, 0x00, 0x00, // vmovdqu [rdx+0x100],ymm6
+            // vandnps ymm7, ymm0, ymm7（输入 Q=0x0FF00FF0×8）→ [rdx+0x120]
+            0xC5, 0xFE, 0x6F, 0x7A, 0x60, // vmovdqu ymm7,[rdx+0x60]
+            0xC5, 0xFC, 0x55, 0xFF, // vandnps ymm7,ymm0,ymm7（ModRM FF：reg=7 rm=7）
+            0xC5, 0xFE, 0x7F, 0xBA, 0x20, 0x01, 0x00, 0x00, // vmovdqu [rdx+0x120],ymm7
+            0xC5, 0xFC, 0x77, // vzeroall：清全部 YMM（低与高 128 都清）
+            0xF4,
+        ],
+        AVX256_DATA,
         NO_REGS,
     ),
     // ---- 0.57.0 / WP3.7：VEX FMA3（128 位 XMM 形态）----
@@ -4744,6 +4809,143 @@ mod tests {
             last.after.xmm[1], 0x4004_0000_0000_0000_3ff8_0000_0000_0000,
             "xmm1 = f64 1.5,2.5"
         );
+    }
+
+    /// 0.62.0 / d43：篡改 `avx_vex256_fp` 的 YMM 高半结果（ymm_hi[2] 一位），
+    /// 语义档必抓（感知 ymm_hi 是 0.61.0 才纳入的状态）。
+    #[test]
+    fn d43_semantic_profile_detects_tampered_avx256_high_result() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "avx_vex256_fp").unwrap();
+        let local = run_case(&mut b, c, 256);
+        // 必须真的产生过非零 ymm_hi（否则「高半参与运算」是空话）。
+        assert!(
+            local.records.iter().any(|r| r.after.ymm_hi[2] != 0),
+            "avx_vex256_fp 从未产生非零 ymm_hi[2]"
+        );
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            if r.after.ymm_hi[2] != 0 {
+                r.after.ymm_hi[2] ^= 1;
+            }
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "AVX.256 ymm_hi 结果位篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Xmm && d.field == "ymm_hi[2]"));
+    }
+
+    /// 0.62.0 / d43：篡改 `avx_vex256_fp` 的低半结果（xmm[0] 一位），语义档必抓。
+    #[test]
+    fn d43_semantic_profile_detects_tampered_avx256_low_result() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "avx_vex256_fp").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            if r.after.xmm[0] != 0 {
+                r.after.xmm[0] ^= 1;
+            }
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "AVX.256 xmm 低半结果位篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Xmm && d.field == "xmm[0]"));
+    }
+
+    /// 0.62.0 / d43：`avx_vex256_fp` 期望值核对——六个输出块与真机 intrinsics
+    /// （gcc -mavx2 编译执行）逐字节一致；同时验证 `vzeroall` 清空全部 YMM。
+    #[test]
+    fn d43_avx256_case_has_expected_interpreter_results() {
+        let c = CASES.iter().find(|c| c.name == "avx_vex256_fp").unwrap();
+        let (mut cpu, mut mem) = setup_case(c);
+        let mut b = Interpreted::default();
+        let mut end = EndReason::StepLimit;
+        for _ in 0..256 {
+            match b.step(&mut cpu, &mut mem) {
+                Step::Ok => {}
+                Step::Halt => {
+                    end = EndReason::Halt;
+                    break;
+                }
+                other => {
+                    end = match other {
+                        Step::Fault(s) => EndReason::Fault(s),
+                        Step::ApiCall { api_id, .. } => EndReason::ApiCall { api_id },
+                        Step::Syscall { number } => EndReason::Syscall { number },
+                        Step::Halt | Step::Ok => unreachable!(),
+                    };
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(end, EndReason::Halt),
+            "avx_vex256_fp 必须 Halt：{end:?}"
+        );
+        // 最终状态：vzeroall 把全部 YMM（低 + 高）清零。
+        assert!(cpu.xmm.iter().all(|&v| v == 0), "vzeroall 后 xmm 应全 0");
+        assert!(
+            cpu.ymm_hi.iter().all(|&v| v == 0),
+            "vzeroall 后 ymm_hi 应全 0"
+        );
+
+        let rd128 = |off: u64| -> (u128, u128) {
+            let mut buf = [0u8; 32];
+            mem.read(c.data_addr + off, &mut buf).unwrap();
+            (
+                u128::from_le_bytes(buf[..16].try_into().unwrap()),
+                u128::from_le_bytes(buf[16..].try_into().unwrap()),
+            )
+        };
+        // 每个块的低/高 128 位 = 真机 intrinsics 的逐字节结果（小端）。
+        let blocks: [(u64, &str, u128, u128); 6] = [
+            (
+                0x80,
+                "vaddps",
+                0x4230_0000_4204_0000_41b0_0000_4130_0000,
+                0x42b0_0000_429a_0000_4284_0000_425c_0000,
+            ),
+            (
+                0xa0,
+                "vsubps",
+                0xc210_0000_c1d8_0000_c190_0000_c110_0000,
+                0xc290_0000_c27c_0000_c258_0000_c234_0000,
+            ),
+            (
+                0xc0,
+                "vminps",
+                0x4080_0000_4040_0000_4000_0000_3f80_0000,
+                0x4100_0000_40e0_0000_40c0_0000_40a0_0000,
+            ),
+            (
+                0xe0,
+                "vmaxps",
+                0x4220_0000_41f0_0000_41a0_0000_4120_0000,
+                0x42a0_0000_428c_0000_4270_0000_4248_0000,
+            ),
+            (
+                0x100,
+                "vpsllw",
+                0xf000_f000_f000_f000_f000_f000_f000_f000,
+                0xf000_f000_f000_f000_f000_f000_f000_f000,
+            ),
+            (
+                0x120,
+                "vandnps",
+                0x0f70_0ff0_0fb0_0ff0_0ff0_0ff0_0070_0ff0,
+                0x0ef0_0ff0_0f10_0ff0_0f30_0ff0_0f50_0ff0,
+            ),
+        ];
+        for (off, name, lo, hi) in blocks {
+            let (got_lo, got_hi) = rd128(off);
+            assert_eq!(got_lo, lo, "{name} 低 128 @+{off:#x}");
+            assert_eq!(got_hi, hi, "{name} 高 128 @+{off:#x}");
+        }
     }
 
     #[test]

@@ -55,10 +55,14 @@ BACKEND = "unicorn-x86_64"
 #   VANDPS 低 lane 错、VCMPPS 误判、VPSHUFB/VSHUFPS 结果错、VCVT* 部分错），
 #   且 PFBT v1 无 YMM 高位字段（ymm= 缺省全 0）→ 三个 AVX case 不能作为 Unicorn
 #   真后端差分对象，本桥显式跳过。
-# 本桥把这 8 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
+# 0.62.0：VEX.256（YMM）再看真后端——Unicorn 2.1.4 虽然导出 UC_X86_REG_YMM0..15，
+# 但 `reg_read(YMMn)` 返回的是 256 位垃圾/未定义高位（实测 sse2_pshufb 的 ymm_hi[0]
+# 读出 0x55b5... 这类堆地址，VEX.128 本应把 YMM 高半清零的语义读不出来），且 PFBT v1
+# 无 YMM 高位字段 → avx_vex256_fp 也不能作为 Unicorn 真后端差分对象，本桥显式跳过。
+# 本桥把这 9 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
 # FMA3 / x87 / AVX 的正确性由 FVECT3/FVECT4/FVECT5/FVECT6/FVECT7 期望值表（Python
 # 独立复算 + libm / 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 /
-# 0059 / 0060 / 0061 已登记「FMA3 / x87 / AVX 无 Unicorn 真后端」）。
+# 0059 / 0060 / 0061 / 0062 已登记「FMA3 / x87 / AVX 无 Unicorn 真后端」）。
 # 跳过清单是白名单：只允许这里列出的 case 名被跳过，其它 case 缺失会由
 # `cpu-diff --foreign` 的 cases 计数断言（110）暴露出来。
 UNICORN_UNSUPPORTED_CASES = frozenset(
@@ -71,6 +75,7 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         "avx_vex128_fp",
         "avx_vex128_int",
         "avx_vex128_convert",
+        "avx_vex256_fp",
     }
 )
 REGS = [

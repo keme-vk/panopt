@@ -4,32 +4,32 @@ version = 3
 
 [[package]]
 name = "panopt-analysis"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "panopt-core",
 ]
 
 [[package]]
 name = "panopt-capi"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "panopt-sdk",
 ]
 
 [[package]]
 name = "panopt-core"
-version = "0.61.0"
+version = "0.62.0"
 
 [[package]]
 name = "panopt-cpu"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "panopt-core",
 ]
 
 [[package]]
 name = "panopt-os"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "panopt-analysis",
  "panopt-core",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "panopt-sdk"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "panopt-analysis",
  "panopt-core",

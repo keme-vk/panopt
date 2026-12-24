@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.61.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.62.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -44,6 +44,50 @@
 > C ABI / `PanoptResult` / 事件 schema 布局零变化，ABI 不跟随 crate 版本递增
 > （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0057 / 0058 / 0059 / 0060 / 0061）。
 
+
+## [0.62.0] · 2026-12-25 · AVX VEX.256（YMM 高半读写）
+
+### 1. 指令（VEX.256 / L=1，ADR 0062）
+
+- **不再一刀切拒绝 L=1**：`exec_vex` 去掉「L=1 一律 Fault」；FMA3（map=2, pp=66, 0x96..=0xBF）的 L=1
+  形态仍 Fault + `unsupported_opcodes`；其余进 `exec_vex_avx` → `exec_vex_0f` 开头 `if vex.l` 转
+  `exec_vex_0f_256`（新）。`vex_hi` 语义：YMM =（低 128 = `xmm[i]`，高 128 = `ymm_hi[i]`）两个 u128，
+  不引入 u256 新类型。
+- **0F map 256 位形态**：`VZEROALL`（`C5 FC 77`，清 `xmm` 与 `ymm_hi` 两组 16 个）；
+  `VMOVDQU/DQA/APS/UPS`（6F/7F、28/29，整 256 位搬移，`read_ymm`/`write_ymm` 读 32 字节含 RipRel）；
+  `VADD/VSUB/VMUL/VDIV/VSQRT` × PS/PD（58/5C/59/5E/51，pp 0/1；pp 2/3 标量 → Fault）；
+  `VAND/VANDN/VOR/VXOR`（54..57）；`VMIN/VMAX`（5D/5F）；`VCMP`（C2 imm8）；`VCVT*` 5A/5B/E6；
+  `VPSHUFD/PSHUFHW/PSHUFLW`（70，pp=66/F3/F2）；`VSHUFPS/PD`（C6）；其余 → `exec_vex_int_op_256`。
+- **0F38 map**：`VPSHUFB ymm`（pp=66, 0x00, L=1）——每 128 位半独立查自己半的表。
+- **整数 256 位（前缀 66 的整数 XMM 全部）**：`exec_vex_int_op_256` 与纯值函数 `vex_int_eval_128`
+  （覆盖 0.61.0 的约 66 个整数 opcode：饱和加減、加减、位逻辑、乘/平均、归约、极值/比较、寄存器计数移位、
+  PACK/UNPACK）；`exec_vex_imm_shift_256`（71/72/73 每半独立，借 128 位 body 临时写 0 号寄存器后读回）。
+- 未实现的 256 位 opcode：`unsupported_opcodes.insert(0x0f00 | op)` + Fault。
+- **修复 0.62.0 内两处自发现缺陷**：
+  (a) `parse_vex` 的 rex 计算 `((!r & 1) << 2) | …` 回归（0.61.0 clippy 清理误改），改为
+      `((r ^ 1) << 2) | ((x ^ 1) << 1) | (b ^ 1)`；
+  (b) `exec_vex_imm_shift_256` 借 0 号寄存器做 128 位 body 时未恢复 `xmm[0]`，会把 YMM0 低半写坏 —
+      改为进入前 `saved0`、结束（含 Fault 路径）恢复。
+
+### 2. 语义与验证
+
+- **真机锚点**（本沙箱 CPU 支持 AVX）：`gcc -mavx2` 汇编器录入 16 条 VEX.256 编码并与 `objdump` 核对；
+  真机 intrinsics（C）复核 `avx_vex256_fp` 六个结果块（vaddps/vsubps/vminps/vmaxps/vpsllw/vandnps）逐字节一致。
+- **差分 case 118→119**：`avx_vex256_fp`（新 `AVX256_DATA` 512 字节：A/B/P/Q 四个 32 字节输入 +
+  6 个 32 字节输出区，互不重叠）；`CASES` 119、`panopt.rs` 断言 119 与 usage 文案；
+  d43 三条（篡改 `ymm_hi[2]` 必抓 / 篡改 `xmm[0]` 必抓 / 六个结果块 u128 锚点 + vzeroall 清空）；
+  `differential::` 64→**67**。
+- **Unicorn**：2.1.4 的 `reg_read(YMM0..15)` 返回 256 位垃圾（实测 `sse2_pshufb` 的 `ymm_hi[0]` 读出堆地址
+  0x55b5…，VEX.128 清零 YMM 高半的语义读不出来）→ 桥白名单 8→**9**（+ `avx_vex256_fp`），
+  stderr `skipped 9 unicorn-unsupported`；真后端差分仍 **110/110** 语义档相等、严格档 3990 全 KnownNoise
+  （runnable = 119 − 9 = 110 不变）；CI Gate 3h 增 `! grep '^CASE avx_vex256_fp'` 与 skipped 9 文案。
+- 新增 `crates/panopt-cpu/tests/vex256.rs` 11 条（vmovdqu 往返、vaddps/vaddpd、vpmaddwd、vpshufd、vcmpps、
+  vpsllw imm、vpshufb、vzeroupper/vzeroall、vzeroupper 只清高半、标量 L=1 非法 Fault）。
+- **边界（如实登记）**：WP3.7 整体未达成（VEX.256 只覆盖 0.61.0 的 128 位 opcode 集合的 256 位形态，
+  `VCVT*` 256 位形态仅在 `exec_vex_0f_256` 内的 5A/5B/E6 三类；EVEX/AVX-512、FMA3 256、VEX.256 标量
+  （本来不存在）后向兼容）；M3 3/8；AC-11 ⚠️；**AVX 无 Unicorn 真后端**（AVX/FMA3/x87 与 0.61.0 相同）；
+  **无 FVECT8 期望值表**（VEX.256 的正确性由 `vex256.rs` 11 条 + `avx_vex256_fp` case 的 d43 锚点
+  + 真机 gcc 复核保证；FVECT7 510 行仅覆盖 VEX.128）；无新增 `REG-NNN`。
 
 ## [0.61.0] · 2026-12-24 · AVX VEX.128 子集 + FVECT7 期望值表
 
