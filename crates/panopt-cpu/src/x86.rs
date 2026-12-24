@@ -48,6 +48,42 @@ pub const R13: usize = 13;
 pub const R14: usize = 14;
 pub const R15: usize = 15;
 
+/// 0.61.0 / WP3.7：解析后的 VEX 前缀（`C4` 3 字节 / `C5` 2 字节）。
+///
+/// 字段按 Intel SDM §2.3.5：R/X/B 是**反转**位（0 = 扩展 +8）；`vvvv` 已反转成
+/// 常规寄存器号 0..15；`map`：1=0F、2=0F38、3=0F3A；`pp`：0=无前缀、1=66、
+/// 2=F3、3=F2（与 legacy 的 F2/F3 对调：pp=2 是 F3，pp=3 是 F2）；
+/// `l`：0=128 位（LZ=0）、1=256 位（LZ=1，本版未实现）；`w`：VEX.W。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VexPrefix {
+    pub r: u8,
+    pub x: u8,
+    pub b: u8,
+    pub vvvv: u8,
+    pub w: bool,
+    pub l: bool,
+    pub map: u8,
+    pub pp: u8,
+}
+
+impl VexPrefix {
+    /// 把 VEX 的 R/X/B 转成 legacy 的 REX 形式（bit2=R、bit1=X、bit0=B），
+    /// 供 `modrm()`/`ea_operand` 复用（REX 高位的 0x40 底座不置位）。
+    pub(crate) fn rex(self) -> u8 {
+        (self.r << 2) | (self.x << 1) | self.b
+    }
+
+    /// `pp` → 等价 legacy 的前缀模式常量。
+    pub(crate) fn pp_name(self) -> &'static str {
+        match self.pp {
+            1 => "66",
+            2 => "F3",
+            3 => "F2",
+            _ => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Ok,
@@ -104,6 +140,20 @@ pub struct Cpu {
     pub x87_sw: u16,
     /// x87 tag word（2 位/物理槽：0=valid 1=zero 2=special 3=empty；FINIT=0xFFFF）。
     pub x87_tag: u16,
+    /// 0.61.0 / WP3.7：AVX（VEX 编码）支持——YMM0..15 的高 128 位。
+    ///
+    /// 本版只实现 **128 位（L=0）XMM 形态** 的 VEX 指令；L=1（256 位 YMM）显式
+    /// 未实现（Fault + `unsupported_opcodes` 记 0x0fxx）。旧 `xmm: [u128;16]`
+    /// 字段与语义不变（低 128 位）；`ymm_hi` 仅由 VZEROUPPER/VZEROALL 清零，
+    /// 并逐位进入差分/见证（`BackendState.ymm_hi`）。
+    pub ymm_hi: [u128; 16],
+    /// 0.61.0：当前 VEX 指令的 vvvv（0..15）。
+    ///
+    /// 解释器是单线程顺序执行，所以把 vvvv 存进 `Cpu` 而不是改 60 个 XMM 辅助
+    /// 函数签名：`exec_vex` 解析后写入、VEX 子集读它当第三操作数，legacy（非 VEX）
+    /// 路径恒为 0 且不被读取（legacy 的 XMM 指令 vvvv 位不用）。这也是一个显式
+    /// 的「VEX 第三源」状态字段，计入 `BackendState.vex_vvvv` 便于差分。
+    pub vex_vvvv: u8,
 }
 
 impl Default for Cpu {
@@ -132,6 +182,8 @@ impl Cpu {
             x87_cw: crate::x87::DEFAULT_CW,
             x87_sw: 0,
             x87_tag: 0xFFFF,
+            ymm_hi: [0; 16],
+            vex_vvvv: 0,
         }
     }
 
@@ -285,11 +337,6 @@ impl Cpu {
     /// 上语义正确，也是更常见的编码，因此差分 case 改用本路径；研究子集仍
     /// 同时保留寄存器计数形式，以免把后端缺陷误当成 x86 语义。
     fn exec_xmm_imm_shift(&mut self, c: &mut Code<'_>, rex: u8, bits: u32) -> Exec {
-        enum Kind {
-            Shl,
-            Shr,
-            Sar,
-        }
         let (sub, dst) = match self.modrm(c, rex) {
             Some(v) => v,
             None => return Exec::Fault("SSE2 立即数移位 ModRM 截断".into()),
@@ -298,6 +345,39 @@ impl Cpu {
             Some(v) => v as u128,
             None => return Exec::Fault("SSE2 立即数移位 imm8 截断".into()),
         };
+        self.exec_xmm_imm_shift_body(dst, sub, imm, bits)
+    }
+
+    /// 0.61.0：VEX 立即数移位（VEX.128.66.0F 71/72/73 /sub ib）。语义与 legacy 相同：
+    /// 目的 = r/m 的 XMM，第一源 = **目的旧值**（VEX 形式下 vvvv 保留，不参与）。
+    fn exec_vex_imm_shift(&mut self, c: &mut Code<'_>, rex: u8, bits: u32, op: u8) -> Exec {
+        let (sub, dst) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 立即数移位 ModRM 截断".into()),
+        };
+        let dst = match dst {
+            Operand::Reg(i) => i,
+            _ => return Exec::Fault("VEX 立即数移位目的必须是 XMM 寄存器".into()),
+        };
+        if !matches!(
+            (op, sub),
+            (0x71, 2 | 4 | 6) | (0x72, 2 | 4 | 6) | (0x73, 2 | 6 | 3 | 7)
+        ) {
+            return Exec::Fault(format!("VEX 立即数移位非法 /sub {sub}（op {op:02X}）"));
+        }
+        let imm = match c.u8() {
+            Some(v) => v as u128,
+            None => return Exec::Fault("VEX 立即数移位 imm8 截断".into()),
+        };
+        self.exec_xmm_imm_shift_body(Operand::Reg(dst), sub, imm, bits)
+    }
+
+    fn exec_xmm_imm_shift_body(&mut self, dst: Operand, sub: u8, imm: u128, bits: u32) -> Exec {
+        enum Kind {
+            Shl,
+            Shr,
+            Sar,
+        }
         // 0.44.0：66 0F 73 /3 /7 是整寄存器按**字节**移位 PSRLDQ/PSLLDQ，
         // 与按 lane 的 PSRLQ/PSLLQ 同 opcode 不同 /sub。ModRM/imm 已读入，
         // 这里直接内联处理，避免二次读字节流。
@@ -1819,6 +1899,12 @@ impl Cpu {
             Ok(v) => v,
             Err(e) => return Exec::Fault(e),
         };
+        self.ucomi_flags(lhs, rhs, bits);
+        Exec::Normal
+    }
+
+    /// UCOMI 公共：按 bits=32/64 比较两标量值并写 ZF/PF/CF（OF/SF/AF=0，保留其他位）。
+    fn ucomi_flags(&mut self, lhs: u64, rhs: u64, bits: u8) {
         let is_nan = if bits == 32 {
             |v: u64| (v as u32 & 0x7fff_ffff) > 0x7f80_0000
         } else {
@@ -1834,15 +1920,109 @@ impl Cpu {
         };
         let mut f = 0u64;
         if is_nan(lhs) || is_nan(rhs) {
-            f |= ZF | PF | CF; // 无序：ZF=PF=CF=1
+            f |= ZF | PF | CF;
         } else if x == y {
-            f |= ZF; // 等于 (含 ±0)
+            f |= ZF;
         } else if x < y {
-            f |= CF; // 小于
+            f |= CF;
         }
-        // 大于：全 0。OF/SF/AF 恒 0（保留其他已建模位如 DF）。
         self.flags = (self.flags & !(ZF | PF | CF | OF | SF | AF)) | f;
-        Exec::Normal
+    }
+
+    /// 0.61.0 / WP3.7：解析 VEX 前缀（`C4` 3 字节 / `C5` 2 字节）并读 VEX 后 opcode。
+    ///
+    /// 返回 `(prefix, opcode)`；截断或非法 map（mmmmm=0/4..31）→ Fault。
+    /// 2 字节 `C5` 隐含 map=0F（1）、W=0、X=B 反转位=1（即不扩展）。
+    fn parse_vex(&mut self, op: u8, c: &mut Code<'_>) -> Result<(VexPrefix, u8), Exec> {
+        let (r, x, b, map, w, vvvv, l, pp) = if op == 0xc5 {
+            let byte = match c.u8() {
+                Some(v) => v,
+                None => return Err(Exec::Fault("VEX2 截断".into())),
+            };
+            // C5 无 X/B 位：对应「不扩展」→ 反转位为 1（与 0.57.0 原实现 x=true, b=true 一致）。
+            (
+                (byte >> 7) & 1,
+                1u8,
+                1u8,
+                1u8,
+                false,
+                (!byte >> 3) & 0xf,
+                byte & 0x4 != 0,
+                byte & 0x3,
+            )
+        } else {
+            let byte1 = match c.u8() {
+                Some(v) => v,
+                None => return Err(Exec::Fault("VEX3 byte1 截断".into())),
+            };
+            let byte2 = match c.u8() {
+                Some(v) => v,
+                None => return Err(Exec::Fault("VEX3 byte2 截断".into())),
+            };
+            (
+                (byte1 >> 7) & 1,
+                (byte1 >> 6) & 1,
+                (byte1 >> 5) & 1,
+                byte1 & 0x1f,
+                byte2 & 0x80 != 0,
+                (!byte2 >> 3) & 0xf,
+                byte2 & 0x4 != 0,
+                byte2 & 0x3,
+            )
+        };
+        if !(1..=3).contains(&map) {
+            return Err(Exec::Fault(format!("VEX map={map} 非法（#UD）")));
+        }
+        let op2 = match c.u8() {
+            Some(v) => v,
+            None => return Err(Exec::Fault("VEX 后缺 opcode".into())),
+        };
+        // R/X/B 是反转位：0 = 扩展 +8。先取 REX 位（bit2=R/bit1=X/bit0=B，0=无扩展），
+        // 再存成「0/1 是否扩展」三字段，`VexPrefix::rex()` 负责重新组装成 REX 形状。
+        let rex = ((!r & 1) << 2) | ((!x & 1) << 1) | (!b & 1);
+        Ok((
+            VexPrefix {
+                r: (rex >> 2) & 1,
+                x: (rex >> 1) & 1,
+                b: rex & 1,
+                vvvv,
+                w,
+                l,
+                map,
+                pp,
+            },
+            op2,
+        ))
+    }
+
+    /// 0.61.0 / WP3.7：VEX 前缀统一入口（`C5`/`C4`）。
+    ///
+    /// 语义要点：
+    /// - legacy 前缀（REX/66/F2/F3）与 VEX 同现 → #UD（Fault，不进报表）；
+    /// - `L=1`（256 位 YMM）本版未实现 → Fault + `unsupported_opcodes` 记 `0x0f00|op2`；
+    /// - map=0F38（2）/0F3A（3）且 opcode 落在 FMA3 区间（0x96..0xBF，pp=66）→
+    ///   `exec_vex_fma3_parsed`（0.57.0/0.58.0 行为不变，改为复用已解析前缀）；
+    /// - 其余 0F / 0F38 / 0F3A 的 128 位形态 → `exec_vex_avx128`（0.61.0 AVX 子集）。
+    fn exec_vex(&mut self, op: u8, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
+        let (vex, op2) = match self.parse_vex(op, c) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if vex.l {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return Exec::Fault(format!(
+                "VEX 256 位（L=1）形态未实现（map={} pp={} op={op2:02X}）",
+                vex.map,
+                vex.pp_name()
+            ));
+        }
+        // 0.61.0：把 vvvv 写进 Cpu 的显式状态，供 VEX 子集灰色的第三操作数使用；
+        // legacy 路径不读它（legacy 没有第三源），所以不污染既有 SSE 语义。
+        self.vex_vvvv = vex.vvvv;
+        if vex.map == 2 && vex.pp == 1 && (0x96..=0xbf).contains(&op2) {
+            return self.exec_vex_fma3_parsed(vex, op2, c, mem, start);
+        }
+        self.exec_vex_avx128(vex, op2, c, mem, start)
     }
 
     /// 0.57.0 / 0.58.0 / WP3.7：VEX 前缀 + FMA3（128 位 XMM 形态）。
@@ -1858,60 +2038,17 @@ impl Cpu {
     ///
     /// 任何别的 VEX 指令（如 AVX 的 VPADDD、VADDPS 等）或 L=1（256 位 YMM）→ Fault，
     /// 写 `unsupported_opcodes` 里用 `0x0f38xx` 编码（沿用 0F38 的报表编号，避免新编号体系）。
-    fn exec_vex_fma3(
+    fn exec_vex_fma3_parsed(
         &mut self,
-        op: u8,
+        vex: VexPrefix,
+        op2: u8,
         c: &mut Code<'_>,
         mem: &mut GuestMemory,
         start: u64,
     ) -> Exec {
-        // 解析 VEX → (R,X,B,W,vvvv,L,pp,map)
-        let (r, x, b, mmmmm, w, vvvv, l, pp): (bool, bool, bool, u8, bool, u8, bool, u8);
-        if op == 0xc5 {
-            let byte = match c.u8() {
-                Some(v) => v,
-                None => return Exec::Fault("VEX2 截断".into()),
-            };
-            r = byte & 0x80 != 0;
-            x = true;
-            b = true;
-            mmmmm = 1; // 2 字节 VEX 隐含 0F map
-            vvvv = (!byte >> 3) & 0xf;
-            l = byte & 0x4 != 0;
-            pp = byte & 0x3;
-            w = false;
-        } else {
-            let byte1 = match c.u8() {
-                Some(v) => v,
-                None => return Exec::Fault("VEX3 byte1 截断".into()),
-            };
-            let byte2 = match c.u8() {
-                Some(v) => v,
-                None => return Exec::Fault("VEX3 byte2 截断".into()),
-            };
-            r = byte1 & 0x80 != 0;
-            x = byte1 & 0x40 != 0;
-            b = byte1 & 0x20 != 0;
-            mmmmm = byte1 & 0x1f;
-            w = byte2 & 0x80 != 0;
-            vvvv = (!byte2 >> 3) & 0xf;
-            l = byte2 & 0x4 != 0;
-            pp = byte2 & 0x3;
-        }
-        // VEX 的 R/X/B 是「反转」位：1 = 无扩展（常规 0..7），0 = 扩展 +8 → 反向成 rex 的 R/X/B。
-        let rex = ((!r as u8) << 2) | ((!x as u8) << 1) | (!b as u8);
-        let op2 = match c.u8() {
-            Some(v) => v,
-            None => return Exec::Fault("VEX 后缺 opcode".into()),
-        };
-        // 本子集只支持 FMA3 0F38 + 66 前缀 + 128 位（L=0）+ opcode 0x98..0x9F。
-        if mmmmm != 2 || pp != 1 || l || !(0x96..=0xbf).contains(&op2) {
-            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
-            return Exec::Fault(format!(
-                "VEX 指令未实现（map={mmmmm} pp={pp} L={} op={op2:02X}）",
-                l as u8
-            ));
-        }
+        let rex = vex.rex();
+        let vvvv = vex.vvvv;
+        let w = vex.w;
         // 0.58.0：低 nibble 6/7 = VFMADDSUB / VFMSUBADD（交替加减，始终打包、无标量）；
         // 8..F 才是「偶打包 / 奇标量」的 VFMADD 等四运算组。
         let low = op2 & 0x0f;
@@ -1923,7 +2060,7 @@ impl Cpu {
         };
         let rip_next = start.wrapping_add(c.p as u64);
         let dst = reg as usize;
-        let src1 = vvvv as usize;
+        let src1 = (vvvv & 0xf) as usize;
         let is_sd = w; // W=1 → 双精度
                        // 打包/标量：addsub 组（6/7）恒打包；其余组偶数 opcode 打包、奇数标量。
         let is_scalar = !is_addsub && (op2 & 1) == 1;
@@ -2053,6 +2190,1609 @@ impl Cpu {
         Exec::Normal
     }
 
+    /// 0.61.0 / WP3.7：AVX 128 位（VEX.L=0）子集分派。
+    ///
+    /// 覆盖：
+    /// - 0F map：VZEROUPPER/VZEROALL（C5 F8/FC 77）、VMOVAPS/UPD/SS/SD（10/11/28/29）、
+    ///   VMOVDQU/DQA（6F/7F，F3/66）、VADD/SUB/MUL/DIV/SQRT PS/PD/SS/SD（58/5C/59/5E/51）、
+    ///   VAND/ANDN/OR/XOR PS/PD（54..57）、VMIN/MAX PS/PD/SS/SD（5D/5F）、
+    ///   VCMP PS/PD/SS/SD（C2 + imm8）、VUCOMIS/COMIS（2E/2F）、
+    ///   VCVT*（5A/5B/E6/2A/2C/2D）、VPSHUFD/PSHUFLW/PSHUFHW（70）、VSHUFPS/PD（C6）、
+    ///   VMOVD/VMOVQ（6E/7E）、VPEXTRW/PINSRW（0F C5/C4）、VMOVMSKPS/PD（50）、
+    ///   整数 XMM 二进制运算：VPADDD/PADDW/PADDQ/PADDB、VPSUBD/PSUBW/PSUBQ/PSUBB、
+    ///   VPAND/PANDN/POR/PXOR、VPADDS*/PSUBS*、VPMULLW/PMULHW/PMULUDQ、VPACK*/VPUNPCK*、
+    ///   VPMADDWD/PSADBW/PAVGB/W、VPCMEQ*/PCMPGT*、VPMIN/MAX U/S、VPSLL/SRL/SRA (imm/reg)、
+    ///   VPSLLDQ/PSRLDQ（73）、VPSHUFB（0F38 00）。
+    ///
+    /// 语义：reg = 目的，vvvv = 第一源（VEX.vvvv），rm = 第二源；标量运算的高位取自 vvvv。
+    /// 未落到已知 opcode 的形态 → Fault + `unsupported_opcodes`（编码 `0x0f00|op`，与 legacy 一致）。
+    fn exec_vex_avx128(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let rex = vex.rex();
+        match vex.map {
+            1 => self.exec_vex_0f(vex, rex, op, c, mem, start),
+            2 => self.exec_vex_0f38(vex, rex, op, c, mem, start),
+            _ => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault(format!("VEX map={} op={op:02X} 未实现", vex.map))
+            }
+        }
+    }
+
+    /// 0.61.0：VEX 0F map 128 位子集。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vex_0f(
+        &mut self,
+        vex: VexPrefix,
+        rex: u8,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let pp = vex.pp;
+        let w = vex.w;
+        match op {
+            // VZEROUPPER（C5 F8 77 / VEX.128.0F.WIG 77）：清零全部 YMM 高 128 位。
+            // VZEROALL（C5 FC 77）是 VEX.256 形态（L=1），已在 exec_vex 以「L=1 未实现」拒绝。
+            0x77 => {
+                if pp != 0 {
+                    return Exec::Fault("VEX 77 需 pp=0（VZEROUPPER）".into());
+                }
+                self.ymm_hi = [0; 16];
+                Exec::Normal
+            }
+            // VMOVD / VMOVQ / VMOVDQU / VMOVDQA
+            0x6f => {
+                // 66 0F 6F = VMOVDQA xmm, xmm/m128；F3 0F 6F = VMOVDQU
+                if pp != 1 && pp != 2 {
+                    return Exec::Fault("VEX 0F 6F 需 pp=66/F3（VMOVDQA/DQU）".into());
+                }
+                self.exec_xmm_mov_full(c, rex, mem, start, false)
+            }
+            0x7f => {
+                if pp != 1 && pp != 2 {
+                    return Exec::Fault("VEX 0F 7F 需 pp=66/F3（VMOVDQA/DQU）".into());
+                }
+                self.exec_xmm_mov_full(c, rex, mem, start, true)
+            }
+            // VMOVSD/MOVSS: 10 (load), 11 (store)
+            0x10 => match pp {
+                2 => self.exec_vex_movscalar(c, rex, mem, start, 32),
+                3 => self.exec_vex_movscalar(c, rex, mem, start, 64),
+                1 => self.exec_xmm_mov_full(c, rex, mem, start, false),
+                0 => self.exec_xmm_mov_full(c, rex, mem, start, false),
+                _ => Exec::Fault("VEX 10 pp 非法".into()),
+            },
+            0x11 => match pp {
+                2 => self.exec_vex_movscalar_store(c, rex, mem, start, 32),
+                3 => self.exec_vex_movscalar_store(c, rex, mem, start, 64),
+                1 => self.exec_xmm_mov_full(c, rex, mem, start, true),
+                0 => self.exec_xmm_mov_full(c, rex, mem, start, true),
+                _ => Exec::Fault("VEX 11 pp 非法".into()),
+            },
+            0x28 => self.exec_xmm_mov_full(c, rex, mem, start, false),
+            0x29 => self.exec_xmm_mov_full(c, rex, mem, start, true),
+            // 浮点算术 58/5C/59/5E/51：pp 0=PS 1=PD 2=SS 3=SD
+            0x58 | 0x5c | 0x59 | 0x5e | 0x51 => {
+                let kind = match op {
+                    0x58 => 0u8,
+                    0x5c => 1,
+                    0x59 => 2,
+                    0x5e => 3,
+                    _ => 4,
+                };
+                match pp {
+                    0 => self.exec_vex_packed_arith(c, rex, mem, start, 32, kind),
+                    1 => self.exec_vex_packed_arith(c, rex, mem, start, 64, kind),
+                    2 => self.exec_vex_scalar_arith(c, rex, mem, start, 32, kind),
+                    _ => self.exec_vex_scalar_arith(c, rex, mem, start, 64, kind),
+                }
+            }
+            // VAND/VANDN/VOR/VXOR（0F 54..57）：pp=0=PS、1=PD
+            0x54..=0x57 => {
+                if pp > 1 {
+                    return Exec::Fault("VEX 逻辑位运算需 pp=0/1".into());
+                }
+                self.exec_vex_fp_logic(c, rex, mem, start, op)
+            }
+            // MIN/MAX 5D/5F：pp 0=PS 1=PD 2=SS 3=SD
+            0x5d | 0x5f => {
+                let is_max = op == 0x5f;
+                match pp {
+                    0 => self.exec_vex_minmax(c, rex, mem, start, 32, is_max, false),
+                    1 => self.exec_vex_minmax(c, rex, mem, start, 64, is_max, false),
+                    2 => self.exec_vex_minmax(c, rex, mem, start, 32, is_max, true),
+                    _ => self.exec_vex_minmax(c, rex, mem, start, 64, is_max, true),
+                }
+            }
+            // VCMP 0F C2 + imm8：pp 0=PS 1=PD 2=SS 3=SD
+            0xc2 => match pp {
+                0 => self.exec_vex_cmp(c, rex, mem, start, 32, false),
+                1 => self.exec_vex_cmp(c, rex, mem, start, 64, false),
+                2 => self.exec_vex_cmp(c, rex, mem, start, 32, true),
+                _ => self.exec_vex_cmp(c, rex, mem, start, 64, true),
+            },
+            // VUCOMI/VCOMI 0F 2E/2F：pp 0=SS 1=SD
+            0x2e | 0x2f => {
+                if pp > 1 {
+                    return Exec::Fault("VEX UCOMI 需 pp=0/1".into());
+                }
+                let bits = if pp == 1 { 64 } else { 32 };
+                self.exec_vex_ucomi(c, rex, mem, start, bits)
+            }
+            // VCVT*：5A（0=CVTPS2PD、1=CVTPD2PS、2=CVTSS2SD、3=CVTSD2SS）
+            0x5a => match pp {
+                0 => self.exec_vex_cvt_pd(c, rex, mem, start, 0),
+                1 => self.exec_vex_cvt_pd(c, rex, mem, start, 1),
+                2 => self.exec_vex_cvt_pd(c, rex, mem, start, 2),
+                _ => self.exec_vex_cvt_pd(c, rex, mem, start, 3),
+            },
+            // 0F 5B：0（无前缀）=VCVTDQ2PS、1（66）=VCVTPS2DQ、2（F3）=VCVTTPS2DQ；pp=3（F2）非法
+            0x5b => match pp {
+                0 => self.exec_vex_cvt_dq(c, rex, mem, start, 0),
+                1 => self.exec_vex_cvt_dq(c, rex, mem, start, 1),
+                2 => self.exec_vex_cvt_dq(c, rex, mem, start, 2),
+                _ => Exec::Fault("VEX 0F 5B pp=3 非法".into()),
+            },
+            // 0F E6：2（F3）=VCVTDQ2PD、3（F2）=VCVTPD2DQ、1（66）=VCVTTPD2DQ；pp=0 非法
+            0xe6 => match pp {
+                2 => self.exec_vex_cvt_e6(c, rex, mem, start, 0),
+                3 => self.exec_vex_cvt_e6(c, rex, mem, start, 1),
+                1 => self.exec_vex_cvt_e6(c, rex, mem, start, 2),
+                _ => Exec::Fault("VEX 0F E6 pp=0 非法".into()),
+            },
+            0x2a => match pp {
+                2 => self.exec_vex_cvt_int_to_fp(c, rex, mem, start, 32),
+                3 => self.exec_vex_cvt_int_to_fp(c, rex, mem, start, 64),
+                _ => Exec::Fault("VEX 0F 2A pp 非法".into()),
+            },
+            0x2c => match pp {
+                2 => self.exec_vex_cvt_fp_to_int(c, rex, mem, start, 32, true),
+                3 => self.exec_vex_cvt_fp_to_int(c, rex, mem, start, 64, true),
+                _ => Exec::Fault("VEX 0F 2C pp 非法".into()),
+            },
+            0x2d => match pp {
+                2 => self.exec_vex_cvt_fp_to_int(c, rex, mem, start, 32, false),
+                3 => self.exec_vex_cvt_fp_to_int(c, rex, mem, start, 64, false),
+                _ => Exec::Fault("VEX 0F 2D pp 非法".into()),
+            },
+            // VPSHUFD（pp=1）无 vvvv；VPSHUFLW/VPSHUFHW（pp=2/3）低/高半取 rm、另一半取 vvvv
+            0x70 => match pp {
+                0 => Exec::Fault("VEX 0F 70 pp=0 非法".into()),
+                1 => self.exec_vex_pshufd(c, rex, mem, start),
+                2 => self.exec_vex_pshufhw(c, rex, mem, start),
+                _ => self.exec_vex_pshuflw(c, rex, mem, start),
+            },
+            // VSHUFPS/PD（C6）
+            0xc6 => match pp {
+                0 => self.exec_vex_shufps(c, rex, mem, start),
+                1 => self.exec_vex_shufpd(c, rex, mem, start),
+                _ => Exec::Fault("VEX 0F C6 pp 非法".into()),
+            },
+            // VMOVD/VMOVQ xmm↔GPR（6E/7E）：66=VMOVD（w=0）/VMOVQ（W=1），F3=VMOVQ
+            0x6e => {
+                if pp != 1 {
+                    return Exec::Fault("VEX 0F 6E 需 pp=66".into());
+                }
+                let width = if w { 64 } else { 32 };
+                self.exec_vex_movd_to_xmm(c, rex, mem, start, width)
+            }
+            0x7e => {
+                if pp == 1 {
+                    let width = if w { 64 } else { 32 };
+                    self.exec_vex_movd_from_xmm(c, rex, mem, start, width)
+                } else if pp == 2 {
+                    // VMOVQ xmm ← xmm/m64（VEX.128.F3.0F 7E）：写低 64、高 64 清零
+                    self.exec_vex_movq_to_xmm(c, rex, mem, start)
+                } else {
+                    Exec::Fault("VEX 0F 7E 需 pp=66/F3".into())
+                }
+            }
+            // VMOVMSKPS/PD（50）pp 0=PS 1=PD
+            0x50 => match pp {
+                0 => self.exec_xmm_msk(c, rex, ("VMOVMSKPS", 32)),
+                1 => self.exec_xmm_msk(c, rex, ("VMOVMSKPD", 64)),
+                _ => Exec::Fault("VEX 0F 50 pp 非法".into()),
+            },
+            // VPEXTRW/PINSRW（C5/C4）
+            0xc5 => {
+                if pp != 1 {
+                    return Exec::Fault("VEX 0F C5 需 pp=66".into());
+                }
+                self.exec_vex_pextrw(c, rex)
+            }
+            0xc4 => {
+                if pp != 1 {
+                    return Exec::Fault("VEX 0F C4 需 pp=66".into());
+                }
+                self.exec_vex_pinsrw(c, rex, if w { 64 } else { 32 })
+            }
+            // 整数 XMM 二元运算（全部 66 前缀）：lane 骨架与 legacy 相同，但左源是 vvvv。
+            // 这份 opcode 集合与 legacy 的 66 0F 整数子集一致（由 exec_vex_int_op 再确认
+            // 各自的 lane 宽度/比较/饱和语义）。
+            0xfe | 0xfd | 0xd4 | 0xfc | 0xfa | 0xf9 | 0xfb | 0xf8 | 0xdb | 0xdf | 0xeb | 0xef
+            | 0xec | 0xed | 0xe8 | 0xe9 | 0xdc | 0xdd | 0xd8 | 0xd9 | 0xd5 | 0xe5 | 0xf4 | 0xd6
+            | 0xde | 0xda | 0xea | 0xe2 | 0xd7 | 0xf5 | 0xf6 | 0xe0 | 0xe1 | 0xe3 | 0xe4 | 0x68
+            | 0x69 | 0x6a | 0x60 | 0x61 | 0x62 | 0x6c | 0x6d | 0x63 | 0x67 | 0x6b | 0x74 | 0x75
+            | 0x76 | 0x64 | 0x65 | 0x66 | 0xd1 | 0xd2 | 0xd3 | 0xf1 | 0xf2 | 0xf3 | 0x72 | 0x73
+            | 0x71 => {
+                if pp != 1 {
+                    return Exec::Fault(format!("VEX 0F {op:02X} 整数形态需 pp=66"));
+                }
+                self.exec_vex_int_op(op, c, rex, mem, start)
+            }
+            _ => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault(format!("VEX 0F {op:02X} 未实现"))
+            }
+        }
+    }
+
+    /// 0.61.0：VEX 0F38 map（128 位）：VPSHUFB（00）、其其余未实现。
+    fn exec_vex_0f38(
+        &mut self,
+        vex: VexPrefix,
+        rex: u8,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        match (vex.pp, op) {
+            (1, 0x00) => self.exec_vex_pshufb(c, rex, mem, start),
+            _ => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault(format!("VEX 0F38 pp={} op={op:02X} 未实现", vex.pp_name()))
+            }
+        }
+    }
+
+    // ---- 0.61.0 / WP3.7：VEX 128 位执行辅助（左源 = vvvv，右源 = rm）----
+
+    /// VEX 版标量浮点算术：dest = vvvv op rm（低 lane），其余位取 vvvv（VEX 无
+    /// 目的旧值依赖）。SQRT 是单源（只读 rm），但其余位同样来自 vvvv。
+    fn exec_vex_scalar_arith(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+        kind: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 标量浮点算术 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let vv = self.vex_vvvv as usize;
+        let lhs = if kind == 4 {
+            0
+        } else {
+            match self.read_scalar_fp(mem, &Operand::Reg(vv as u8), rip_next, bits) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            }
+        };
+        let rhs = match self.read_scalar_fp(mem, &rm, rip_next, bits) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let result = match Self::fp_lane(bits, kind, lhs, rhs) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        // 高 128/bits 位来自 vvvv（VEX 标量规则）；低 bits 位是新结果。
+        let hi = self.xmm[vv];
+        let d = reg as usize;
+        self.xmm[d] = if bits == 32 {
+            (hi & !0xffff_ffffu128) | result as u32 as u128
+        } else {
+            (hi & !0xffff_ffff_ffff_ffffu128) | result as u128
+        };
+        Exec::Normal
+    }
+
+    /// VEX 版打包浮点算术：dest = vvvv op rm，每 lane 独立；写满 128 位。
+    fn exec_vex_packed_arith(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+        kind: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 打包浮点 ModRM 截断".into()),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let vv = self.vex_vvvv as usize;
+        let lhs = if kind == 4 { 0 } else { self.xmm[vv] };
+        let lanes = if bits == 32 { 4 } else { 2 };
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let shift = lane * bits as usize;
+            let a = ((lhs >> shift) & Self::xmm_lane_mask(bits as u32)) as u64;
+            let b = ((rhs >> shift) & Self::xmm_lane_mask(bits as u32)) as u64;
+            let r = match Self::fp_lane(bits, kind, a, b) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            out |= (r as u128) << shift;
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX 版浮点位逻辑：dest = vvvv op rm（AND/ANDN/OR/XOR；ANDN 为 ~vvvv & rm）。
+    fn exec_vex_fp_logic(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        op: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 浮点逻辑 ModRM 截断".into()),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let lhs = self.xmm[self.vex_vvvv as usize];
+        let out = match op {
+            0x54 => lhs & rhs,
+            0x55 => !lhs & rhs,
+            0x56 => lhs | rhs,
+            _ => lhs ^ rhs,
+        };
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX 版 MIN/MAX：dest = vvvv op rm；标量时高半来自 vvvv。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vex_minmax(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+        is_max: bool,
+        scalar: bool,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 浮点极值 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let vv = self.vex_vvvv as usize;
+        if scalar {
+            let lhs = match self.read_scalar_fp(mem, &Operand::Reg(vv as u8), rip_next, bits) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let rhs = match self.read_scalar_fp(mem, &rm, rip_next, bits) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let r = Self::fp_minmax_lane(bits, lhs, rhs, is_max);
+            let hi = self.xmm[vv];
+            let d = reg as usize;
+            self.xmm[d] = if bits == 32 {
+                (hi & !0xffff_ffffu128) | (r as u32 as u128)
+            } else {
+                (hi & !0xffff_ffff_ffff_ffffu128) | r as u128
+            };
+        } else {
+            let rhs = match self.read_xmm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let lhs = self.xmm[vv];
+            let mask = Self::xmm_lane_mask(bits as u32);
+            let lanes = if bits == 32 { 4 } else { 2 };
+            let mut out = 0u128;
+            for lane in 0..lanes {
+                let shift = lane * bits as usize;
+                let a = ((lhs >> shift) & mask) as u64;
+                let b = ((rhs >> shift) & mask) as u64;
+                let r = Self::fp_minmax_lane(bits, a, b, is_max);
+                out |= (r as u128) << shift;
+            }
+            self.xmm[reg as usize] = out;
+        }
+        Exec::Normal
+    }
+
+    /// VEX 版 CMP：dest = (vvvv op rm) per lane；imm8 低 3 位谓词；标量高位来自 vvvv。
+    fn exec_vex_cmp(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+        scalar: bool,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 浮点比较 ModRM 截断".into()),
+        };
+        let imm = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 浮点比较 imm8 截断".into()),
+        };
+        let pred = imm & 7;
+        let rip_next = start.wrapping_add(c.p as u64);
+        let mask = Self::xmm_lane_mask(bits as u32);
+        let vv = self.vex_vvvv as usize;
+        if scalar {
+            let lhs = match self.read_scalar_fp(mem, &Operand::Reg(vv as u8), rip_next, bits) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let rhs = match self.read_scalar_fp(mem, &rm, rip_next, bits) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let r = if bits == 32 {
+                Self::fp_cmp_lane32(pred, lhs as u32, rhs as u32) as u64
+            } else {
+                Self::fp_cmp_lane64(pred, lhs, rhs)
+            };
+            let low = r & mask as u64;
+            let hi = self.xmm[vv];
+            let d = reg as usize;
+            self.xmm[d] = if bits == 32 {
+                (hi & !0xffff_ffffu128) | (low as u32 as u128)
+            } else {
+                (hi & !0xffff_ffff_ffff_ffffu128) | low as u128
+            };
+        } else {
+            let rhs = match self.read_xmm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let lhs = self.xmm[vv];
+            let lanes = if bits == 32 { 4 } else { 2 };
+            let mut out = 0u128;
+            for lane in 0..lanes {
+                let shift = lane * bits as usize;
+                let a = ((lhs >> shift) & mask) as u64;
+                let b = ((rhs >> shift) & mask) as u64;
+                let r = if bits == 32 {
+                    Self::fp_cmp_lane32(pred, a as u32, b as u32) as u64
+                } else {
+                    Self::fp_cmp_lane64(pred, a, b)
+                };
+                out |= (r as u128) << shift;
+            }
+            self.xmm[reg as usize] = out;
+        }
+        Exec::Normal
+    }
+
+    /// VEX 版 UCOMI/COMI（VCOMISS/VCOMISD/VUCOMISS/VUCOMISD /r）：
+    /// 源1 = vvvv（VEX 第一源），源2 = rm；flags 写 ZF/PF/CF/OF/SF/AF 同 legacy。
+    /// 注意 reg 字段（ModRM.reg）在 VEX 形式里仍占位为 0..7 编码，不参与运算。
+    fn exec_vex_ucomi(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+    ) -> Exec {
+        let (_reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX UCOMI 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let vv = self.vex_vvvv as usize;
+        let lhs = match self.read_scalar_fp(mem, &Operand::Reg(vv as u8), rip_next, bits) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let rhs = match self.read_scalar_fp(mem, &rm, rip_next, bits) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.ucomi_flags(lhs, rhs, bits);
+        Exec::Normal
+    }
+
+    /// VEX 版 CVT 5A：CVTPS2PD/CVTPD2PS/CVTSS2SD/CVTSD2SS（标量高半来自 vvvv）。
+    fn exec_vex_cvt_pd(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        kind: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX CVT 5A ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let vv = self.vex_vvvv as usize;
+        match kind {
+            0 => {
+                let s64 = match self.read_scalar_fp(mem, &rm, rip_next, 64) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let lo = Self::cvt_f32_to_f64(s64 as u32);
+                let hi = Self::cvt_f32_to_f64((s64 >> 32) as u32);
+                self.xmm[reg as usize] = (lo as u128) | ((hi as u128) << 64);
+            }
+            1 => {
+                let src = match self.read_xmm(mem, &rm, rip_next) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let lo = Self::cvt_f64_to_f32(src as u64) as u64;
+                let hi = Self::cvt_f64_to_f32((src >> 64) as u64) as u64;
+                self.xmm[reg as usize] = (lo | (hi << 32)) as u128;
+            }
+            2 => {
+                let s = match self.read_scalar_fp(mem, &rm, rip_next, 32) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let r = Self::cvt_f32_to_f64(s as u32);
+                let hi = self.xmm[vv];
+                self.xmm[reg as usize] = (hi & !0xffff_ffff_ffff_ffffu128) | (r as u128);
+            }
+            _ => {
+                let s = match self.read_scalar_fp(mem, &rm, rip_next, 64) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let r = Self::cvt_f64_to_f32(s);
+                let hi = self.xmm[vv];
+                let d = reg as usize;
+                self.xmm[d] = (hi & !0xffff_ffffu128) | (r as u128);
+            }
+        }
+        Exec::Normal
+    }
+
+    /// VEX 版 CVT 5B：CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ。
+    fn exec_vex_cvt_dq(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        kind: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX CVT 5B ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let src = match self.read_xmm(mem, &rm, rip_next) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let mut out = 0u128;
+        for lane in 0..4 {
+            let shift = lane * 32;
+            let w = ((src >> shift) & 0xffff_ffff) as u32;
+            let r: u32 = match kind {
+                0 => Self::cvt_i32_to_f32(w),
+                1 => Self::cvt_f32_to_i32(w, false),
+                _ => Self::cvt_f32_to_i32(w, true),
+            };
+            out |= (r as u128) << shift;
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX 版 CVT E6：CVTDQ2PD / CVTPD2DQ / CVTTPD2DQ。
+    fn exec_vex_cvt_e6(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        kind: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX CVT E6 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        if kind == 0 {
+            let s64 = match self.read_scalar_fp(mem, &rm, rip_next, 64) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let lo = Self::cvt_i32_to_f64(s64 as u32);
+            let hi = Self::cvt_i32_to_f64((s64 >> 32) as u32);
+            self.xmm[reg as usize] = (lo as u128) | ((hi as u128) << 64);
+            return Exec::Normal;
+        }
+        let src = match self.read_xmm(mem, &rm, rip_next) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let a = src as u64;
+        let b = (src >> 64) as u64;
+        let r0 = Self::cvt_f64_to_i32(a, kind == 2);
+        let r1 = Self::cvt_f64_to_i32(b, kind == 2);
+        self.xmm[reg as usize] = ((r0 as u64) | ((r1 as u64) << 32)) as u128;
+        Exec::Normal
+    }
+
+    /// VEX 版 CVTSI2SS/SD：dest = vvvv 作为高位保留源；低 lane = 转换结果。
+    fn exec_vex_cvt_int_to_fp(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX CVTSI2S* ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let src_w: u8 = if rex & 8 != 0 { 64 } else { 32 };
+        let raw = match self.read_op(mem, &rm, rip_next, src_w) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(format!("VEX CVTSI2S* 源读取失败: {e}")),
+        };
+        let vv = self.vex_vvvv as usize;
+        let hi = self.xmm[vv];
+        let d = reg as usize;
+        if bits == 32 {
+            let r = if src_w == 64 {
+                Self::cvt_i64_to_f32(raw)
+            } else {
+                Self::cvt_i32_to_f32(raw as u32)
+            };
+            self.xmm[d] = (hi & !0xffff_ffffu128) | (r as u128);
+        } else {
+            let r = if src_w == 64 {
+                Self::cvt_i64_to_f64(raw)
+            } else {
+                Self::cvt_i32_to_f64(raw as u32)
+            };
+            self.xmm[d] = (hi & !0xffff_ffff_ffff_ffffu128) | (r as u128);
+        }
+        Exec::Normal
+    }
+
+    /// VEX 版 CVT*2SI：reg 是 GPR 目的，rm 是 XMM/m 源。
+    fn exec_vex_cvt_fp_to_int(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        src_bits: u8,
+        trunc: bool,
+    ) -> Exec {
+        self.exec_xmm_cvt_fp_to_int(c, rex, mem, start, src_bits, trunc)
+    }
+
+    /// VEX 版 VMOVSS/VMOVSD（reg,m 形式：10）。语义与 legacy 不同：
+    /// reg←reg：低 32/64 位取 **rm**，高位取 **vvvv**；
+    /// reg←mem：低 32/64 位取 mem，高位清零（AVX：VMOVSS/VMOVSD reg, m32/m64 清零高 128 位）。
+    fn exec_vex_movscalar(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VMOVSS/SD ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let v = match self.read_scalar_fp(mem, &rm, rip_next, bits) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let vv = self.vex_vvvv as usize;
+        let d = reg as usize;
+        if bits == 32 {
+            self.xmm[d] = match rm {
+                Operand::Reg(_) => (self.xmm[vv] & !0xffff_ffffu128) | (v as u32 as u128),
+                _ => v as u32 as u128,
+            };
+        } else {
+            self.xmm[d] = match rm {
+                Operand::Reg(_) => (self.xmm[vv] & !0xffff_ffff_ffff_ffffu128) | (v as u128),
+                _ => v as u128,
+            };
+        }
+        Exec::Normal
+    }
+
+    /// VEX 版 VMOVSS/VMOVSD store（11）：reg←reg 时低 lane 取 **reg**（源），
+    /// 高半取 **vvvv**（VEX 规则：三操作数合并）；mem 只写 4/8 字节。
+    fn exec_vex_movscalar_store(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VMOVSS/SD store ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let v = self.xmm[reg as usize];
+        let vv = self.vex_vvvv as usize;
+        match &rm {
+            Operand::Reg(i) => {
+                let d = *i as usize;
+                if bits == 32 {
+                    self.xmm[d] = (self.xmm[vv] & !0xffff_ffffu128) | (v as u32 as u128);
+                } else {
+                    self.xmm[d] = (self.xmm[vv] & !0xffff_ffff_ffff_ffffu128) | (v as u64 as u128);
+                }
+                Exec::Normal
+            }
+            _ => {
+                let a = match self.op_addr(&rm, rip_next) {
+                    Some(a) => a,
+                    None => return Exec::Fault("VEX VMOVSS/SD store 地址无效".into()),
+                };
+                let r = if bits == 32 {
+                    mem.write_u32(a, v as u32)
+                } else {
+                    mem.write_u64(a, v as u64)
+                };
+                match r {
+                    Ok(()) => Exec::Normal,
+                    Err(e) => Exec::Fault(format!("VEX VMOVSS/SD store 失败: {e}")),
+                }
+            }
+        }
+    }
+
+    /// VEX VMOVQ xmm ← xmm/m64（VEX.128.F3.0F 7E）：低 64 位取源，高 64 清零。
+    fn exec_vex_movq_to_xmm(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VMOVQ(7E) ModRM 截断".into()),
+        };
+        let v = match self.read_scalar_fp(mem, &rm, start.wrapping_add(c.p as u64), 64) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.xmm[reg as usize] = v as u128;
+        Exec::Normal
+    }
+
+    /// VEX VMOVD/VMOVQ xmm ← GPR/m（0F 6E，66 前缀；width=32/64）。
+    /// 写低 32/64 位，**清零其余位**（AVX 规则：VMOVD/VMOVQ 清高，与 legacy 保留不同）。
+    fn exec_vex_movd_to_xmm(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        width: u8,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VMOVD/VMOVQ ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let v = match self.read_op(mem, &rm, rip_next, width) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(format!("VEX VMOVD/VMOVQ 源读取失败: {e}")),
+        };
+        self.xmm[reg as usize] = if width == 64 {
+            v as u128
+        } else {
+            v as u32 as u128
+        };
+        Exec::Normal
+    }
+
+    /// VEX VMOVD/VMOVQ GPR ← XMM（0F 7E，66=VMOVD（W=0）/VMOVQ（W=1），F3=VMOVQ）：
+    /// rm 必须是 XMM 寄存器，reg 是 GPR 目的。写 32/64 位（32 位清高 32）。
+    fn exec_vex_movd_from_xmm(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        width: u8,
+    ) -> Exec {
+        let _ = (mem, start);
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VMOVD/VMOVQ 7E ModRM 截断".into()),
+        };
+        let src = match rm {
+            Operand::Reg(i) => self.xmm[i as usize],
+            _ => return Exec::Fault("VEX VMOVD/VMOVQ 7E 源必须是 XMM 寄存器".into()),
+        };
+        if width == 64 {
+            self.set_reg(reg as usize, 64, src as u64);
+        } else {
+            self.set_reg(reg as usize, 32, src as u32 as u64);
+        }
+        Exec::Normal
+    }
+
+    /// VEX VPEXTRW（VEX.128.66.0F 3A 15 /r ib 与 VEX.128.66.0F C5 /r ib 等价）：
+    /// 这里处理 0F map 的 C5 形式（rm 是 XMM 源，reg 是 GPR 目的）。
+    fn exec_vex_pextrw(&mut self, c: &mut Code<'_>, rex: u8) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPEXTRW ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VPEXTRW 缺 imm8".into());
+        };
+        let src = match rm {
+            Operand::Reg(i) => self.xmm[i as usize],
+            _ => return Exec::Fault("VEX VPEXTRW 源必须是 XMM 寄存器".into()),
+        };
+        let v = (src >> (16 * (imm & 7) as u32)) & 0xffff;
+        self.set_reg(reg, 32, v as u64);
+        Exec::Normal
+    }
+
+    /// VEX VPINSRW（VEX.128.66.0F C4 /r ib）：rm 是 GPR/m16 源（由 width 决定读法），
+    /// 目的 xmm 的高位取 vvvv（VEX 合并语义：dest = vvvv 除插入 word 外全部）。
+    fn exec_vex_pinsrw(&mut self, c: &mut Code<'_>, rex: u8, width: u8) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPINSRW ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VPINSRW 缺 imm8".into());
+        };
+        let src_idx = match rm {
+            Operand::Reg(i) => i,
+            _ => return Exec::Fault("VEX VPINSRW 源必须是 GPR 寄存器".into()),
+        };
+        let v = self.get_reg(src_idx, width) & 0xffff;
+        let slot = (imm & 7) as u32;
+        let shift = 16 * slot;
+        let vv = self.vex_vvvv as usize;
+        let cur = self.xmm[vv];
+        self.xmm[reg as usize] = (cur & !(0xffffu128 << shift)) | ((v as u128) << shift);
+        Exec::Normal
+    }
+
+    /// VEX VPSHUFLW（VEX.128.F2.0F 70 /r ib）：低 4 word 由 imm8 选 rm word0..3（不洗的高 4
+    /// word = 低 word 4..7？语义：低 4 word 洗牌（源 = rm 的低 4 word），高 4 word = vvvv 高 4 word）。
+    fn exec_vex_pshuflw(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPSHUFLW ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VPSHUFLW 缺 imm8".into());
+        };
+        let src = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let hi = self.xmm[self.vex_vvvv as usize];
+        let mut out = 0u128;
+        for i in 0..4u32 {
+            let sel = ((imm >> (2 * i)) & 3) as u32;
+            out |= ((src >> (16 * sel)) & 0xffff) << (16 * i);
+        }
+        out |= hi & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX VPSHUFHW（VEX.128.F3.0F 70 /r ib）：高 4 word 洗 rm 的高 4 word，低 4 word 取 vvvv 低 4 word。
+    fn exec_vex_pshufhw(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPSHUFHW ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VPSHUFHW 缺 imm8".into());
+        };
+        let src = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let lo = self.xmm[self.vex_vvvv as usize];
+        let mut out = lo & 0x0000_0000_0000_0000_ffff_ffff_ffff_ffff;
+        for i in 0..4u32 {
+            let sel = ((imm >> (2 * i)) & 3) as u32 + 4;
+            out |= ((src >> (16 * sel)) & 0xffff) << (16 * (i + 4));
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX VPSHUFD（VEX.128.66.0F 70 /r ib）：源是 rm（与 legacy 相同语义）。
+    fn exec_vex_pshufd(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPSHUFD ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VPSHUFD 缺 imm8".into());
+        };
+        let src = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let mut out = 0u128;
+        for i in 0..4u32 {
+            let sel = (imm >> (2 * i)) & 3;
+            out |= ((src >> (32 * sel as u32)) & 0xffff_ffff) << (32 * i);
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX VSHUFPS：低 2 dword 取 vvvv，高 2 dword 取 rm（legacy 低 2 取目的 reg）。
+    fn exec_vex_shufps(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VSHUFPS ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VSHUFPS 缺 imm8".into());
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let lhs = self.xmm[self.vex_vvvv as usize];
+        let mut out = 0u128;
+        for i in 0..2u32 {
+            let sel = (imm >> (2 * i)) & 3;
+            out |= ((lhs >> (32 * sel as u32)) & 0xffff_ffff) << (32 * i);
+        }
+        for i in 0..2u32 {
+            let sel = (imm >> (2 * (i + 2))) & 3;
+            out |= ((rhs >> (32 * sel as u32)) & 0xffff_ffff) << (32 * (i + 2));
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX VSHUFPD：低 64 取 vvvv 的 q[imm0]，高 64 取 rm 的 q[imm1]。
+    fn exec_vex_shufpd(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VSHUFPD ModRM 截断".into()),
+        };
+        let Some(imm) = c.u8() else {
+            return Exec::Fault("VEX VSHUFPD 缺 imm8".into());
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let lhs = self.xmm[self.vex_vvvv as usize];
+        let q = |v: u128, i: u8| -> u128 { (v >> (64 * (i & 1) as u32)) & 0xffff_ffff_ffff_ffff };
+        let out = q(lhs, imm & 1) | (q(rhs, (imm >> 1) & 1) << 64);
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// VEX VPSHUFB（VEX.128.66.0F38 00 /r）：mask 在 rm，表源在 vvvv。
+    fn exec_vex_pshufb(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX VPSHUFB ModRM 截断".into()),
+        };
+        let mask = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        let src = self.xmm[self.vex_vvvv as usize];
+        let mut out = 0u128;
+        for i in 0..16u32 {
+            let m = ((mask >> (8 * i)) & 0xff) as u8;
+            if m & 0x80 == 0 {
+                let idx = (m & 0x0f) as u32;
+                out |= ((src >> (8 * idx)) & 0xff) << (8 * i);
+            }
+        }
+        self.xmm[reg as usize] = out;
+        Exec::Normal
+    }
+
+    /// 0.61.0 / WP3.7：VEX 整数 XMM 操作（0F map，VEX.128.66.0F /r，128 位）。
+    ///
+    /// 操作数（Intel SDM §14.9）：`reg` = 目的 XMM，`vvvv` = 第一源 XMM，`rm` = 第二源
+    /// XMM/m128。逐操作码复用 legacy 专用骨架（`_with_lhs` 版本），只是第一源从 legacy
+    /// 的「目的旧值」换成 vvvv；`reg == vvvv` 时结果同 legacy 别名语义。
+    /// 立即数移位 71/72/73 用 `exec_vex_imm_shift`（第一源是目的自身，vvvv 保留为 0000）。
+    /// 未入表的 opcode → Fault + `unsupported_opcodes`（`0x0f00|op`）。
+    fn exec_vex_int_op(
+        &mut self,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let vv = self.vex_vvvv as usize;
+        let lhs = self.xmm[vv];
+        match op {
+            // 立即数移位
+            0x71 => self.exec_vex_imm_shift(c, rex, 16, op),
+            0x72 => self.exec_vex_imm_shift(c, rex, 32, op),
+            0x73 => self.exec_vex_imm_shift(c, rex, 64, op),
+            // 饱和字节/字加减
+            0xec => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDSB", 16, 8),
+                lhs,
+                |a, b| (a as i8).saturating_add(b as i8) as u8 as u128,
+            ),
+            0xed => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDSW", 8, 16),
+                lhs,
+                |a, b| (a as i16).saturating_add(b as i16) as u16 as u128,
+            ),
+            0xdc => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDUSB", 16, 8),
+                lhs,
+                |a, b| (a as u8).saturating_add(b as u8) as u128,
+            ),
+            0xdd => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDUSW", 8, 16),
+                lhs,
+                |a, b| (a as u16).saturating_add(b as u16) as u128,
+            ),
+            0xe8 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBSB", 16, 8),
+                lhs,
+                |a, b| (a as i8).saturating_sub(b as i8) as u8 as u128,
+            ),
+            0xe9 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBSW", 8, 16),
+                lhs,
+                |a, b| (a as i16).saturating_sub(b as i16) as u16 as u128,
+            ),
+            0xd8 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBUSB", 16, 8),
+                lhs,
+                |a, b| (a as u8).saturating_sub(b as u8) as u128,
+            ),
+            0xd9 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBUSW", 8, 16),
+                lhs,
+                |a, b| (a as u16).saturating_sub(b as u16) as u128,
+            ),
+            // 打包/去打包/归约/乘/平均/比较
+            0xfe => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDD", 4, 32),
+                lhs,
+                |a, b| a + b,
+            ),
+            0xfd => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDW", 8, 16),
+                lhs,
+                |a, b| a + b,
+            ),
+            0xfc => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDB", 16, 8),
+                lhs,
+                |a, b| a + b,
+            ),
+            0xd4 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPADDQ", 2, 64),
+                lhs,
+                |a, b| Self::xmm_lane_add(a, b, 64),
+            ),
+            0xfa => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBD", 4, 32),
+                lhs,
+                |a, b| a.wrapping_sub(b) & 0xffff_ffff,
+            ),
+            0xf9 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBW", 8, 16),
+                lhs,
+                |a, b| a.wrapping_sub(b) & 0xffff,
+            ),
+            0xf8 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBB", 16, 8),
+                lhs,
+                |a, b| a.wrapping_sub(b),
+            ),
+            0xfb => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSUBQ", 2, 64),
+                lhs,
+                |a, b| Self::xmm_lane_sub(a, b, 64),
+            ),
+            0xdb => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPAND", 1, 128),
+                lhs,
+                |a, b| a & b,
+            ),
+            0xdf => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPANDN", 1, 128),
+                lhs,
+                |a, b| (!a) & b,
+            ),
+            0xeb => {
+                self.exec_xmm_lane_op_with_lhs(c, rex, mem, start, ("VPOR", 1, 128), lhs, |a, b| {
+                    a | b
+                })
+            }
+            0xef => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPXOR", 1, 128),
+                lhs,
+                |a, b| a ^ b,
+            ),
+            0xd5 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMULLW", 8, 16),
+                lhs,
+                |a, b| a.wrapping_mul(b),
+            ),
+            0xe5 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMULHW", 8, 16),
+                lhs,
+                |a, b| {
+                    let p = ((a as u16 as i16) as i32).wrapping_mul((b as u16 as i16) as i32);
+                    (p >> 16) as u16 as u128
+                },
+            ),
+            0xe4 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMULHUW", 8, 16),
+                lhs,
+                |a, b| (a * b) >> 16,
+            ),
+            0xf4 => self.exec_xmm_pmuludq_with_lhs(c, rex, mem, start, lhs),
+            0xe0 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPAVGB", 16, 8),
+                lhs,
+                |a, b| (a + b + 1) >> 1,
+            ),
+            0xe3 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPAVGW", 8, 16),
+                lhs,
+                |a, b| (a + b + 1) >> 1,
+            ),
+            0xf5 => self.exec_xmm_reduce_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMADDWD", 16, 32),
+                lhs,
+                |a, b| {
+                    let p = ((a as u16 as i16) as i32).wrapping_mul((b as u16 as i16) as i32);
+                    p as u32 as u128
+                },
+            ),
+            0xf6 => self.exec_xmm_reduce_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSADBW", 8, 64),
+                lhs,
+                |a, b| a.abs_diff(b),
+            ),
+            0xda => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMINUB", 16, 8),
+                lhs,
+                |a, b| a.min(b),
+            ),
+            0xde => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMAXUB", 16, 8),
+                lhs,
+                |a, b| a.max(b),
+            ),
+            0xea => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMINSW", 8, 16),
+                lhs,
+                |a, b| (a as u16 as i16).min(b as u16 as i16) as u16 as u128,
+            ),
+            0xee => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPMAXSW", 8, 16),
+                lhs,
+                |a, b| (a as u16 as i16).max(b as u16 as i16) as u16 as u128,
+            ),
+            0x74 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPEQB", 16, 8),
+                lhs,
+                |a, b| {
+                    if a == b {
+                        0xff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0x75 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPEQW", 8, 16),
+                lhs,
+                |a, b| {
+                    if a == b {
+                        0xffff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0x76 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPEQD", 4, 32),
+                lhs,
+                |a, b| {
+                    if a == b {
+                        0xffff_ffff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0x64 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPGTB", 16, 8),
+                lhs,
+                |a, b| {
+                    if (a as u8 as i8) > (b as u8 as i8) {
+                        0xff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0x65 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPGTW", 8, 16),
+                lhs,
+                |a, b| {
+                    if (a as u16 as i16) > (b as u16 as i16) {
+                        0xffff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0x66 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPCMPGTD", 4, 32),
+                lhs,
+                |a, b| {
+                    if (a as u32 as i32) > (b as u32 as i32) {
+                        0xffff_ffff
+                    } else {
+                        0
+                    }
+                },
+            ),
+            0xd1 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSRLW", 8, 16),
+                lhs,
+                |a, b| Self::xmm_lane_shr(a, b, 16),
+            ),
+            0xd2 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSRLD", 4, 32),
+                lhs,
+                |a, b| Self::xmm_lane_shr(a, b, 32),
+            ),
+            0xd3 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSRLQ", 2, 64),
+                lhs,
+                |a, b| Self::xmm_lane_shr(a, b, 64),
+            ),
+            0xf1 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSLLW", 8, 16),
+                lhs,
+                |a, b| Self::xmm_lane_shl(a, b, 16),
+            ),
+            0xf2 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSLLD", 4, 32),
+                lhs,
+                |a, b| Self::xmm_lane_shl(a, b, 32),
+            ),
+            0xf3 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSLLQ", 2, 64),
+                lhs,
+                |a, b| Self::xmm_lane_shl(a, b, 64),
+            ),
+            0xe1 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSRAW", 8, 16),
+                lhs,
+                |a, b| Self::xmm_lane_sar(a, b, 16),
+            ),
+            0xe2 => self.exec_xmm_lane_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPSRAD", 4, 32),
+                lhs,
+                |a, b| Self::xmm_lane_sar(a, b, 32),
+            ),
+            // 0x7e 是 VMOVD/Q（由 exec_vex_0f 的 0x6e/0x7e 分支处理，不在此表）
+            0x63 => {
+                self.exec_xmm_pack_op_with_lhs(c, rex, mem, start, ("VPACKSSWB", 16, 8), lhs, |a| {
+                    (a as u16 as i16).clamp(i8::MIN as i16, i8::MAX as i16) as u8 as u128
+                })
+            }
+            0x67 => {
+                self.exec_xmm_pack_op_with_lhs(c, rex, mem, start, ("VPACKUSWB", 16, 8), lhs, |a| {
+                    (a as u16 as i16).clamp(0, u8::MAX as i16) as u8 as u128
+                })
+            }
+            0x6b => self.exec_xmm_pack_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPACKSSDW", 32, 16),
+                lhs,
+                |a| (a as u32 as i32).clamp(i16::MIN as i32, i16::MAX as i32) as u16 as u128,
+            ),
+            0x60 => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKLBW", 8, false), lhs)
+            }
+            0x61 => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKLWD", 16, false), lhs)
+            }
+            0x62 => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKLDQ", 32, false), lhs)
+            }
+            0x6c => self.exec_xmm_unpack_op_with_lhs(
+                c,
+                rex,
+                mem,
+                start,
+                ("VPUNPCKLQDQ", 64, false),
+                lhs,
+            ),
+            0x68 => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKHBW", 8, true), lhs)
+            }
+            0x69 => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKHWD", 16, true), lhs)
+            }
+            0x6a => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKHDQ", 32, true), lhs)
+            }
+            0x6d => {
+                self.exec_xmm_unpack_op_with_lhs(c, rex, mem, start, ("VPUNPCKHQDQ", 64, true), lhs)
+            }
+            _ => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault(format!("VEX 0F {op:02X} 整数形态未实现"))
+            }
+        }
+    }
+
     /// 0.33.0 / 0.34.0 / WP3.7：SSE2 XMM lane 二元运算公共骨架。
     ///
     /// `lane_bits=128` 用于 PAND/PANDN/POR 这类整寄存器按位逻辑；
@@ -2081,6 +3821,52 @@ impl Cpu {
             Err(e) => return Exec::Fault(e),
         };
         let lhs = self.xmm[reg as usize];
+        self.exec_xmm_lane_op_body(c, mem, reg, lhs, rhs, label, lane_count, lane_bits, op)
+    }
+
+    /// 0.61.0：lane 骨架的「显式第一源」版本（供 VEX 三操作数复用；legacy 不走）。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_xmm_lane_op_with_lhs<F>(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        spec: (&'static str, usize, u32),
+        lhs: u128,
+        op: F,
+    ) -> Exec
+    where
+        F: Fn(u128, u128) -> u128,
+    {
+        let (label, lane_count, lane_bits) = spec;
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault(format!("{label} ModRM 截断")),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.exec_xmm_lane_op_body(c, mem, reg, lhs, rhs, label, lane_count, lane_bits, op)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_xmm_lane_op_body<F>(
+        &mut self,
+        _c: &mut Code<'_>,
+        _mem: &mut GuestMemory,
+        reg: u8,
+        lhs: u128,
+        rhs: u128,
+        _label: &'static str,
+        lane_count: usize,
+        lane_bits: u32,
+        op: F,
+    ) -> Exec
+    where
+        F: Fn(u128, u128) -> u128,
+    {
         let mask = if lane_bits == 128 {
             u128::MAX
         } else {
@@ -2130,6 +3916,48 @@ impl Cpu {
             Err(e) => return Exec::Fault(e),
         };
         let lhs = self.xmm[reg as usize];
+        self.exec_xmm_pack_op_body(reg, lhs, rhs, in_bits, out_bits, pack)
+    }
+
+    /// 0.37.0 / WP3.7：PACK 骨架的显式第一源版本（0.61.0 VEX 复用）。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_xmm_pack_op_with_lhs<F>(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        spec: (&'static str, u32, u32),
+        lhs: u128,
+        pack: F,
+    ) -> Exec
+    where
+        F: Fn(u128) -> u128,
+    {
+        let (label, in_bits, out_bits) = spec;
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault(format!("{label} ModRM 截断")),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.exec_xmm_pack_op_body(reg, lhs, rhs, in_bits, out_bits, pack)
+    }
+
+    fn exec_xmm_pack_op_body<F>(
+        &mut self,
+        reg: u8,
+        lhs: u128,
+        rhs: u128,
+        in_bits: u32,
+        out_bits: u32,
+        pack: F,
+    ) -> Exec
+    where
+        F: Fn(u128) -> u128,
+    {
         let in_mask = Self::xmm_lane_mask(in_bits);
         let out_mask = Self::xmm_lane_mask(out_bits);
         let lanes = 128 / in_bits;
@@ -2173,6 +4001,48 @@ impl Cpu {
             Err(e) => return Exec::Fault(e),
         };
         let lhs = self.xmm[reg as usize];
+        self.exec_xmm_reduce_op_body(reg, lhs, rhs, in_bits, out_bits, reduce)
+    }
+
+    /// 0.43.0 / 0.61.0：REDUCE 骨架的显式第一源版本（VEX 复用）。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_xmm_reduce_op_with_lhs<F>(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        spec: (&'static str, u32, u32),
+        lhs: u128,
+        reduce: F,
+    ) -> Exec
+    where
+        F: Fn(u128, u128) -> u128,
+    {
+        let (label, in_bits, out_bits) = spec;
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault(format!("{label} ModRM 截断")),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.exec_xmm_reduce_op_body(reg, lhs, rhs, in_bits, out_bits, reduce)
+    }
+
+    fn exec_xmm_reduce_op_body<F>(
+        &mut self,
+        reg: u8,
+        lhs: u128,
+        rhs: u128,
+        in_bits: u32,
+        out_bits: u32,
+        reduce: F,
+    ) -> Exec
+    where
+        F: Fn(u128, u128) -> u128,
+    {
         let in_mask = Self::xmm_lane_mask(in_bits);
         let out_mask = Self::xmm_lane_mask(out_bits);
         let per = out_bits / in_bits;
@@ -2214,6 +4084,39 @@ impl Cpu {
             Err(e) => return Exec::Fault(e),
         };
         let lhs = self.xmm[reg as usize];
+        self.exec_xmm_unpack_op_body(reg, lhs, rhs, lane_bits, high)
+    }
+
+    /// 0.38.0 / 0.61.0：UNPACK 骨架的显式第一源版本（VEX 复用）。
+    fn exec_xmm_unpack_op_with_lhs(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        spec: (&'static str, u32, bool),
+        lhs: u128,
+    ) -> Exec {
+        let (label, lane_bits, high) = spec;
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault(format!("{label} ModRM 截断")),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.exec_xmm_unpack_op_body(reg, lhs, rhs, lane_bits, high)
+    }
+
+    fn exec_xmm_unpack_op_body(
+        &mut self,
+        reg: u8,
+        lhs: u128,
+        rhs: u128,
+        lane_bits: u32,
+        high: bool,
+    ) -> Exec {
         let mask = Self::xmm_lane_mask(lane_bits);
         let half = (128 / lane_bits) / 2;
         let base = if high { half } else { 0 };
@@ -2250,6 +4153,30 @@ impl Cpu {
             Err(e) => return Exec::Fault(e),
         };
         let lhs = self.xmm[reg as usize];
+        self.exec_xmm_pmuludq_body(reg, lhs, rhs)
+    }
+
+    /// 0.39.0 / 0.61.0：PMULUDQ 的显式第一源版本（VEX 复用）。
+    fn exec_xmm_pmuludq_with_lhs(
+        &mut self,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+        lhs: u128,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("PMULUDQ ModRM 截断".into()),
+        };
+        let rhs = match self.read_xmm(mem, &rm, start.wrapping_add(c.p as u64)) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.exec_xmm_pmuludq_body(reg, lhs, rhs)
+    }
+
+    fn exec_xmm_pmuludq_body(&mut self, reg: u8, lhs: u128, rhs: u128) -> Exec {
         let mut out = 0u128;
         for lane in 0..2u32 {
             let shift = lane * 64;
@@ -4136,7 +6063,7 @@ impl Cpu {
                 if rex != 0 || opsize16 || rep != 0 {
                     return Exec::Fault("VEX 前不得有 REX/66/F2/F3（#UD）".into());
                 }
-                self.exec_vex_fma3(op, c, mem, start)
+                self.exec_vex(op, c, mem, start)
             }
 
             _ => {

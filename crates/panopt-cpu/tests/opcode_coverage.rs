@@ -4642,14 +4642,16 @@ fn vex_fma3_rejects_unsupported_vex_forms() {
     let (c, _, s) = run(&code);
     assert!(matches!(s, Step::Fault(_)), "L=1 必须 Fault");
     assert!(c.unsupported_opcodes.contains(&0x0f98), "未实现 VEX 进报表");
-    // 非 FMA 的 0F38 opcode（如 0x00=PSHUFB 的 VEX 形态）→ Fault
-    let code = [0xC4, 0xE2, 0x69, 0x00, 0xC1, 0xF4];
-    let (_, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "VEX 0F38 0x00 未实现");
-    // 非 0F38 map（如 0F map 的 VEX）→ Fault
-    let code = [0xC4, 0xE1, 0x69, 0x98, 0xC1, 0xF4]; // mmmmm=1 (0F)
-    let (_, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "非 FMA map 必须 Fault");
+    // 非 FMA 的 0F38 opcode（未实现的 VEX.0F38 0x08 = VPERMILPS 家族）→ Fault + 报表
+    let code = [0xC4, 0xE2, 0x69, 0x08, 0xC1, 0xF4];
+    let (c, _, s) = run(&code);
+    assert!(matches!(s, Step::Fault(_)), "VEX 0F38 0x08 未实现");
+    assert!(
+        c.unsupported_opcodes.contains(&0x0f08),
+        "未实现 0F38 VEX 进报表"
+    );
+    // 非 FMA 的 0F map：C4 E1 69 58 C1 = VADDPS（0.61.0 AVX 子集要执行，不再 Fault）；
+    // 这里只保留「VEX 前 66 前缀」的 #UD 检查（下面）。
     // VEX 前有 66/F3 前缀 → Fault（#UD）
     let code = [0x66, 0xC4, 0xE2, 0x69, 0x98, 0xC1, 0xF4];
     let (_, _, s) = run(&code);

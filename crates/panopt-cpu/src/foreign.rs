@@ -235,9 +235,21 @@ fn parse_state_fields(kv: &[&str]) -> Result<BackendState, String> {
         Some(v) => parse_xmm_list(v)?,
         None => [0u128; 16],
     };
+    // 0.61.0：ymm_hi 是 AVX YMM 高 128 位；旧后端/PFBT 缺省视为全 0（向后兼容）。
+    let ymm_hi = match opt_field(kv, "ymm") {
+        Some(v) => parse_xmm_list(v)?,
+        None => [0u128; 16],
+    };
+    // 0.61.0：vex_vvvv 是解释器影子字段，真 CPU 无对应架构状态；外部 PFBT 缺省为 0。
+    let vex_vvvv = match opt_field(kv, "vvvv") {
+        Some(v) => parse_hex(v)? as u8,
+        None => 0,
+    };
     Ok(BackendState {
         regs,
         xmm,
+        ymm_hi,
+        vex_vvvv,
         rip,
         flags: parse_hex(field(kv, "flags")?)?,
         halted,
@@ -371,10 +383,18 @@ fn fmt_state(a: &BackendState) -> String {
         .map(|v| format!("{v:032x}"))
         .collect::<Vec<_>>()
         .join(",");
+    let ymm = a
+        .ymm_hi
+        .iter()
+        .map(|v| format!("{v:032x}"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "regs={} xmm={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
+        "regs={} xmm={} ymm={} vvvv={:#x} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
         regs,
         xmm,
+        ymm,
+        a.vex_vvvv,
         a.rip,
         a.flags,
         u8::from(a.halted),

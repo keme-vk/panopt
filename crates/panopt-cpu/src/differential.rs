@@ -497,6 +497,34 @@ const SSE_PACKED_FP: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x40,
 ];
 
+/// 0.61.0 / WP3.7：AVX（VEX.128）差分数据（256 字节，均为 16 字节对齐边界的操作数）。
+/// - 0x00 A f32 1,2,3,4；0x10 B f32 10,20,30,40；0x20 C f32 100,200,300,400
+/// - 0x30 ints 1,2,3,4；0x40 ints 5,6,7,8
+/// - 0x50 f32 1.5,2.5,-3.5,4.0；0x60 f32 1.9,2.9,-3.9,-4.0
+/// - 0x70 f64 1.5,2.5；0x80 f64 1.9,2.9
+/// - 0x90 0xFF00FF00×4；0xA0 0x0FF00FF0×4
+/// - 0xB0 bytes 0..15；0xC0 bytes 15..0
+/// - 0xD0 u64 1,2；0xE0 u64 3,4
+/// - 0xF0 dword 0x80000000,0x7FFFFFFF,0,0x80000000（movmskps）
+const AVX_DATA: &[u8] = &[
+    0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x40,
+    0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0xA0, 0x41, 0x00, 0x00, 0xF0, 0x41, 0x00, 0x00, 0x20, 0x42,
+    0x00, 0x00, 0xC8, 0x42, 0x00, 0x00, 0x48, 0x43, 0x00, 0x00, 0x96, 0x43, 0x00, 0x00, 0xC8, 0x43,
+    0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+    0x05, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x60, 0xC0, 0x00, 0x00, 0x80, 0x40,
+    0x33, 0x33, 0xF3, 0x3F, 0x9A, 0x99, 0x39, 0x40, 0x9A, 0x99, 0x79, 0xC0, 0x00, 0x00, 0x80, 0xC0,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xFE, 0x3F, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x07, 0x40,
+    0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF,
+    0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+];
+
 static CASES: &[ProgramCase] = &[
     case("nop_halt", &[0x90, 0x90, 0xF4], &[], NO_REGS),
     case(
@@ -1786,6 +1814,132 @@ static CASES: &[ProgramCase] = &[
         SSE_FP_MINMAX_SCALAR,
         NO_REGS,
     ),
+    // ---- 0.61.0 / WP3.7：AVX（VEX.128）子集（三条 case）----
+    // 注意：Unicorn 2.1.4 的 VEX.128 译码有大量语义缺陷（实测：vaddss 忽略 vvvv 高半、
+    // vmulps/vminps/vcmpps/vpshufb/vandps 等返回 0 或误值），PFBT v1 也无 YMM 高位字段
+    // → AVX case 不能作为 Unicorn 真后端差分对象，桥接侧白名单跳过（unicorn_bridge.py）。
+    // 正确性由 FVECT7 期望值表（独立 Python fractions 复算 + 真机 AVX 探针逐行交叉）与
+    // float_vectors_avx 测试锚定（ADR 0061）。
+    //
+    // 内存偏移一律 <0x80 用 disp8，>=0x80 用 mod=10 disp32（disp8 是 i8，0x80 为 -128）。
+    case(
+        "avx_vex128_fp",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            0x0F, 0x10, 0x0A, // movups xmm1,[rdx]       A = 1,2,3,4
+            0x0F, 0x10, 0x52, 0x10, // movups xmm2,[rdx+0x10]  B = 10,20,30,40
+            0x0F, 0x10, 0x5A, 0x20, // movups xmm3,[rdx+0x20]  C = 100,200,300,400
+            // vaddps xmm0,xmm1,xmm2 = 11,22,33,44 → [rdx+0x50]
+            0xC5, 0xF0, 0x58, 0xC2, // vaddps xmm0,xmm1,xmm2
+            0x0F, 0x11, 0x42, 0x50, // movups [rdx+0x50],xmm0
+            // vsubps xmm0,xmm1,xmm2 = -9,-18,-27,-36 → [rdx+0x60]
+            0xC5, 0xF0, 0x5C, 0xC2, // vsubps xmm0,xmm1,xmm2
+            0x0F, 0x11, 0x42, 0x60, // movups [rdx+0x60],xmm0
+            // vmulps xmm0,xmm1,xmm3 = 100,400,900,1600 → [rdx+0x70]
+            0xC5, 0xF0, 0x59, 0xC3, // vmulps xmm0,xmm1,xmm3
+            0x0F, 0x11, 0x42, 0x70, // movups [rdx+0x70],xmm0
+            // vaddss xmm0,xmm1,xmm3：低 32 = 1+100=101.0，高 96 来自 vvvv=xmm1 的 2,3,4 → [rdx+0x80]
+            0xC5, 0xF2, 0x58, 0xC3, // vaddss xmm0,xmm1,xmm3
+            0x0F, 0x11, 0x82, 0x80, 0x00, 0x00, 0x00, // movups [rdx+0x80],xmm0
+            // vminps xmm0,xmm1,xmm2 = 1,2,3,4 → [rdx+0x90]
+            0xC5, 0xF0, 0x5D, 0xC2, // vminps xmm0,xmm1,xmm2
+            0x0F, 0x11, 0x82, 0x90, 0x00, 0x00, 0x00, // movups [rdx+0x90],xmm0
+            // vmaxps xmm0,xmm1,xmm3 = 100,200,300,400 → [rdx+0xA0]
+            0xC5, 0xF0, 0x5F, 0xC3, // vmaxps xmm0,xmm1,xmm3
+            0x0F, 0x11, 0x82, 0xA0, 0x00, 0x00, 0x00, // movups [rdx+0xA0],xmm0
+            // vcmpps xmm0,xmm1,xmm2,imm0(EQ) → 全 0 → [rdx+0xB0]
+            0xC5, 0xF0, 0xC2, 0xC2, 0x00, // vcmpps xmm0,xmm1,xmm2,eq
+            0x0F, 0x11, 0x82, 0xB0, 0x00, 0x00, 0x00, // movups [rdx+0xB0],xmm0
+            // vdivps xmm0,xmm1,xmm3 = 0.01 x4 → [rdx+0xC0]
+            0xC5, 0xF0, 0x5E, 0xC3, // vdivps xmm0,xmm1,xmm3
+            0x0F, 0x11, 0x82, 0xC0, 0x00, 0x00, 0x00, // movups [rdx+0xC0],xmm0
+            // vsqrtps xmm0,xmm1 → 1,√2,√3,2 → [rdx+0xD0]
+            0xC5, 0xF0, 0x51, 0xC1, // vsqrtps xmm0,xmm1
+            0x0F, 0x11, 0x82, 0xD0, 0x00, 0x00, 0x00, // movups [rdx+0xD0],xmm0
+            0xF4,
+        ],
+        AVX_DATA,
+        NO_REGS,
+    ),
+    case(
+        "avx_vex128_int",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            0xC5, 0xFA, 0x6F, 0x4A, 0x30, // vmovdqu xmm1,[rdx+0x30] = 1,2,3,4
+            0xC5, 0xFA, 0x6F, 0x52, 0x40, // vmovdqu xmm2,[rdx+0x40] = 5,6,7,8
+            // vpaddd xmm0,xmm1,xmm2 = 6,8,10,12 → [rdx+0x50]
+            0xC5, 0xF1, 0xFE, 0xC2, // vpaddd xmm0,xmm1,xmm2
+            0xC5, 0xFA, 0x7F, 0x42, 0x50, // vmovdqu [rdx+0x50],xmm0
+            // vpsubd xmm0,xmm2,xmm1 = 4,4,4,4 → [rdx+0x60]（vvvv=2）
+            0xC5, 0xE9, 0xFA, 0xC1, // vpsubd xmm0,xmm2,xmm1
+            0xC5, 0xFA, 0x7F, 0x42, 0x60, // vmovdqu [rdx+0x60],xmm0
+            // vpxor xmm0,xmm1,xmm2 → [rdx+0x70]
+            0xC5, 0xF1, 0xEF, 0xC2, // vpxor xmm0,xmm1,xmm2
+            0xC5, 0xFA, 0x7F, 0x42, 0x70, // vmovdqu [rdx+0x70],xmm0
+            // vpand xmm0,xmm1,xmm2 → [rdx+0x80]
+            0xC5, 0xF1, 0xDB, 0xC2, // vpand xmm0,xmm1,xmm2
+            0xC5, 0xFA, 0x7F, 0x82, 0x80, 0x00, 0x00, 0x00, // vmovdqu [rdx+0x80],xmm0
+            // vpandn xmm0,xmm1,xmm2（~xmm1 & xmm2）→ [rdx+0x90]
+            0xC5, 0xF1, 0xDF, 0xC2, // vpandn xmm0,xmm1,xmm2
+            0xC5, 0xFA, 0x7F, 0x42, 0x70, // vmovdqu [rdx+0x70],xmm0（覆盖；<0x80）
+            // vpor xmm0,xmm1,xmm2 → [rdx+0xA0]
+            0xC5, 0xF1, 0xEB, 0xC2, // vpor xmm0,xmm1,xmm2
+            0xC5, 0xFA, 0x7F, 0x42, 0x60, // vmovdqu [rdx+0x60],xmm0
+            // vpshufd xmm0,xmm2,0x1B（reverse）→ [rdx+0x10]
+            0xC5, 0xF1, 0x70, 0xC2, 0x1B, // vpshufd xmm0,xmm2,0x1B
+            0xC5, 0xFA, 0x7F, 0x42, 0x10, // vmovdqu [rdx+0x10],xmm0
+            // vpshufb xmm0,xmm1,[rdx+0xB0]（表=xmm1=0..15? 不：xmm1=1,2,3,4 ints；mask=[0xB0]=0..15）
+            0xC4, 0xE2, 0x71, 0x00, 0x82, 0xB0, 0x00, 0x00,
+            0x00, // vpshufb xmm0,xmm1,[rdx+0xB0]
+            0xC5, 0xFA, 0x7F, 0x42, 0x50, // vmovdqu [rdx+0x50],xmm0
+            // vpsllw xmm1,xmm1,3（VEX.128.66.0F 71 /6 ib）→ [rdx+0x40]
+            0xC5, 0xF1, 0x71, 0xF1, 0x03, // vpsllw xmm1,xmm1,3
+            0xC5, 0xFA, 0x7F, 0x4A, 0x40, // vmovdqu [rdx+0x40],xmm1
+            // vzeroupper（清全部 ymm 高位）
+            0xC5, 0xF8, 0x77, // vzeroupper
+            0xF4,
+        ],
+        AVX_DATA,
+        NO_REGS,
+    ),
+    case(
+        "avx_vex128_convert",
+        &[
+            0x48, 0xBA, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rdx, data
+            // vcvtdq2ps xmm0,[rdx+0x30]（1,2,3,4）→ 1.0,2.0,3.0,4.0 → [rdx+0x10]
+            0xC5, 0xF8, 0x5B, 0x42, 0x30, // vcvtdq2ps xmm0,[rdx+0x30]（pp=0；无 vvvv）
+            0x0F, 0x11, 0x42, 0x10, // movups [rdx+0x10],xmm0
+            // vcvttps2dq xmm0,[rdx+0x50]（1.5,2.5,-3.5,4.0）→ 1,2,-3,4
+            0xC5, 0xFA, 0x5B, 0x42, 0x50, // vcvttps2dq xmm0,[rdx+0x50]（pp=2 F3）
+            0x0F, 0x11, 0x42, 0x20, // movups [rdx+0x20],xmm0
+            // vcvtps2dq xmm0,[rdx+0x60]（1.9,2.9,-3.9,-4.0）RNE → 2,3,-4,-4
+            0xC5, 0xF9, 0x5B, 0x42, 0x60, // vcvtps2dq xmm0,[rdx+0x60]（pp=1 66）
+            0x0F, 0x11, 0x42, 0x30, // movups [rdx+0x30],xmm0
+            // vcvtdq2pd xmm0,[rdx+0x10]?? 已被覆盖；用 [rdx+0x30]? 也已被覆盖。
+            // 改：先载入 [rdx+0x30]=1,2,3,4 的 int，做 cvtpd → [rdx+0x40]
+            0xC5, 0xF2, 0xE6, 0x42,
+            0x30, // vcvtdq2pd xmm0,[rdx+0x30]（pp=2 F3；读低 64 位=1,2）
+            0x0F, 0x11, 0x42, 0x40, // movups [rdx+0x40],xmm0
+            // vcvttpd2dq xmm0,[rdx+0x70]（f64 1.5,2.5）→ 1,2
+            0xC5, 0xF9, 0xE6, 0x42, 0x70, // vcvttpd2dq xmm0,[rdx+0x70]（pp=1 66）
+            0x0F, 0x11, 0x42, 0x50, // movups [rdx+0x50],xmm0
+            // vcvtpd2dq xmm0,[rdx+0x80]（f64 1.9,2.9）RNE → 2,3
+            0xC5, 0xFB, 0xE6, 0x82, 0x80, 0x00, 0x00,
+            0x00, // vcvtpd2dq xmm0,[rdx+0x80]（pp=3 F2）
+            0x0F, 0x11, 0x42, 0x60, // movups [rdx+0x60],xmm0
+            // vcvtsd2ss xmm0,xmm1,xmm1：低 32=(f32)xmm1.low64（1.5f64→1.5f32），高 96 取 vvvv=xmm1
+            0xC5, 0xFA, 0x6F, 0x4A, 0x70, // vmovdqu xmm1,[rdx+0x70] ← f64 1.5,2.5
+            0xC5, 0xF3, 0x5A, 0xC1, // vcvtsd2ss xmm0,xmm1,xmm1（vvvv=1, rm=1, pp=3 F2）
+            0x0F, 0x11, 0x42, 0x70, // movups [rdx+0x70],xmm0
+            // vmurd: vmovd xmm0, eax (eax=2 from vcvtps2dq)
+            0x8B, 0x42, 0x30, // mov eax,[rdx+0x30] = 2（vcvtps2dq 结果）
+            0xC5, 0xF9, 0x6E, 0xC0, // vmovd xmm0,eax
+            0xC5, 0xFA, 0x7F, 0x42, 0x00, // vmovdqu [rdx],xmm0（自由地址 0x00）
+            0xF4,
+        ],
+        AVX_DATA,
+        NO_REGS,
+    ),
     // ---- 0.57.0 / WP3.7：VEX FMA3（128 位 XMM 形态）----
     // 注意：Unicorn 2.1.4 对 FMA3 报 UC_ERR_INSN_INVALID，无法作为真后端对照；
     // FMA3 的正确性由 FVECT3 期望值表（独立 Python fractions 复算 + libm fma 探针）保证。
@@ -2090,6 +2244,12 @@ pub struct BackendState {
     pub regs: [u64; 16],
     /// 0.32.0 / WP3.7：16 个 128 位 XMM 寄存器，逐位纳入客户机可见状态。
     pub xmm: [u128; 16],
+    /// 0.61.0 / WP3.7：AVX YMM0..15 的高 128 位（只由 VZEROUPPER 清零，VEX 128 指令不动它）。
+    /// 逐位纳入客户机可见状态（`xmm[i]` 是 YMM[i] 的低 128 位）。
+    pub ymm_hi: [u128; 16],
+    /// 0.61.0 / WP3.7：解释器内部「当前 VEX 指令的 vvvv」影子字段（VEX 子集的第三操作数）。
+    /// 真 CPU 没有对应架构状态，语义档不比；严格档仍逐位比较，用来抓取影子状态泄露。
+    pub vex_vvvv: u8,
     pub rip: u64,
     pub flags: u64,
     pub halted: bool,
@@ -2116,6 +2276,8 @@ pub fn capture_backend_state(cpu: &Cpu, mem: &GuestMemory) -> BackendState {
     BackendState {
         regs: cpu.regs,
         xmm: cpu.xmm,
+        ymm_hi: cpu.ymm_hi,
+        vex_vvvv: cpu.vex_vvvv,
         rip: cpu.rip,
         flags: cpu.flags,
         halted: cpu.halted,
@@ -2508,6 +2670,31 @@ fn diff_state(step: u64, a: &BackendState, b: &BackendState, out: &mut Vec<Diff>
             );
         }
     }
+    // 0.61.0 / WP3.7：YMM 高 128 位逐位比较（AVX 客户机可见状态，VZEROUPPER 清零）。
+    for i in 0..16 {
+        if a.ymm_hi[i] != b.ymm_hi[i] {
+            push_diff(
+                out,
+                step,
+                DiffKind::Xmm,
+                format!("ymm_hi[{i}]"),
+                format!("{:#034x}", a.ymm_hi[i]),
+                format!("{:#034x}", b.ymm_hi[i]),
+            );
+        }
+    }
+    // 0.61.0：vex_vvvv 是解释器的 VEX 解析影子字段（真 CPU/PFBT 无对应架构状态）——
+    // 严格档比较（抓影子状态泄露），语义档不比（见 diff_state_semantic）。
+    if a.vex_vvvv != b.vex_vvvv {
+        push_diff(
+            out,
+            step,
+            DiffKind::Flags,
+            "vex_vvvv".into(),
+            a.vex_vvvv.to_string(),
+            b.vex_vvvv.to_string(),
+        );
+    }
     if a.rip != b.rip {
         push_diff(
             out,
@@ -2716,6 +2903,18 @@ fn diff_state_semantic(
                 format!("xmm[{i}]"),
                 format!("{:#034x}", a.xmm[i]),
                 format!("{:#034x}", b.xmm[i]),
+            );
+        }
+    }
+    for i in 0..16 {
+        if a.ymm_hi[i] != b.ymm_hi[i] {
+            push_diff(
+                out,
+                step,
+                DiffKind::Xmm,
+                format!("ymm_hi[{i}]"),
+                format!("{:#034x}", a.ymm_hi[i]),
+                format!("{:#034x}", b.ymm_hi[i]),
             );
         }
     }
@@ -4442,6 +4641,109 @@ mod tests {
         assert_eq!(r[9], 0x0100, "FCOMPP 1.0<1.5 → C0，弹两次后 TOP=0");
         assert_eq!(r[10], 0xC000_0000_0000_0000, "FCMOVNB 取 1.5 的尾数");
         assert_eq!(r[11], 0x3FFF, "FCMOVNB 取 1.5 的指数+符号");
+    }
+
+    /// 0.61.0 / d42：篡改 avx_vex128_fp 的 vsqrtps 结果（xmm0）一位，语义档必抓。
+    #[test]
+    fn d42_semantic_profile_detects_tampered_avx_xmm_result() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "avx_vex128_fp").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.xmm[0] ^= 1; // vsqrtps 结果 bit0
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "AVX xmm 结果位篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Xmm && d.field == "xmm[0]"));
+    }
+
+    /// 0.61.0 / d42：篡改 avx_vex128_int 的整数结果（xmm1 的 vpsllw 结果）一位，语义档必抓。
+    #[test]
+    fn d42_semantic_profile_detects_tampered_avx_int_result() {
+        let mut b = Interpreted::default();
+        let c = CASES.iter().find(|c| c.name == "avx_vex128_int").unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.xmm[1] ^= 1 << 4;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "AVX 整数 vpsllw 结果篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Xmm && d.field == "xmm[1]"));
+    }
+
+    /// 0.61.0 / d42：篡改 avx_vex128_convert 的 GPR 物化结果（EAX=2）一位，语义档必抓。
+    #[test]
+    fn d42_semantic_profile_detects_tampered_avx_convert_gpr() {
+        let mut b = Interpreted::default();
+        let c = CASES
+            .iter()
+            .find(|c| c.name == "avx_vex128_convert")
+            .unwrap();
+        let local = run_case(&mut b, c, 256);
+        let mut tampered = local.clone();
+        for r in tampered.records.iter_mut() {
+            r.after.regs[RAX] ^= 1;
+        }
+        let report = compare_traces_with(&local, &tampered, ComparisonProfile::Semantic);
+        assert!(!report.equal(), "AVX vmovd 物化结果篡改却恒绿");
+        assert!(report
+            .diffs
+            .iter()
+            .any(|d| d.kind == DiffKind::Registers && d.field == "regs[0]"));
+    }
+
+    /// 0.61.0 / d42：AVX 三条 case 的解释器期望值核对（与独立 Python 复算 / FVECT7 口径）。
+    #[test]
+    fn d42_avx_cases_have_expected_interpreter_results() {
+        let mut b = Interpreted::default();
+        let mut run = |name: &str| -> BackendTrace {
+            let c = CASES.iter().find(|c| c.name == name).unwrap();
+            run_case(&mut b, c, 256)
+        };
+        // --- fp ---
+        let t = run("avx_vex128_fp");
+        assert!(matches!(t.end, EndReason::Halt), "avx_vex128_fp 必须 Halt");
+        let last = t.records.last().unwrap();
+        // xmm0 = vsqrtps(xmm1) = √1,√2,√3,√4 = 3f800000,3fb504f3,3fddb3d7,40000000（高位在前）
+        assert_eq!(
+            last.after.xmm[0], 0x4000_0000_3fdd_b3d7_3fb5_04f3_3f80_0000,
+            "vsqrtps 结果"
+        );
+        // 内存侧的 vaddps 结果 [DATA_ADDR+0x50]：页摘要已进入 BackendState（diff/fp check）。
+        // 多步 case 的最后一步是 vsqrtps 的 store，页摘要随每条记录逐位比较。
+        // --- int ---
+        let t = run("avx_vex128_int");
+        assert!(matches!(t.end, EndReason::Halt));
+        let last = t.records.last().unwrap();
+        assert_eq!(
+            last.after.xmm[1], 0x0000_0020_0000_0018_0000_0010_0000_0008,
+            "vpsllw [8,16,24,32]"
+        );
+        assert_eq!(
+            last.after.xmm[2], 0x0000_0008_0000_0007_0000_0006_0000_0005,
+            "xmm2 未变"
+        );
+        // --- convert ---
+        let t = run("avx_vex128_convert");
+        assert!(matches!(t.end, EndReason::Halt));
+        let last = t.records.last().unwrap();
+        assert_eq!(
+            last.after.regs[RAX], 2,
+            "vmovd 物化 vcvtps2dq 的结果 [2,3,-4,-4] → eax=2"
+        );
+        assert_eq!(last.after.xmm[0], 2, "vmovd xmm0 只写低 32，高 96 清零");
+        assert_eq!(
+            last.after.xmm[1], 0x4004_0000_0000_0000_3ff8_0000_0000_0000,
+            "xmm1 = f64 1.5,2.5"
+        );
     }
 
     #[test]

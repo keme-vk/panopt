@@ -50,10 +50,15 @@ BACKEND = "unicorn-x86_64"
 # 实测），且 PFBT v1 没有 x87 状态字段（ST/TOP/控制字/状态字）→ x87 case 不能作为
 # 真后端差分对象；本桥显式跳过 x87_fpu_subset。0.60.0 的 x87_fpu_cmp（比较/条件码/
 # FILD/FIST/FISTTP）同属 x87 子集，沿用同一跳过。
-# 本桥把这 5 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
-# FMA3 / x87 的正确性由 FVECT3/FVECT4/FVECT5/FVECT6 期望值表（Python 独立复算 + libm /
-# 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 / 0059 / 0060 已登记
-# 「FMA3 / x87 无 Unicorn 真后端」）。
+# 0.61.0：Unicorn 2.1.4 的 VEX.128 译码有大量语义缺陷（实测，distinct 操作数：
+#   VADDSS 高半/低 lane 结果错（把 vvvv 高位丢失）、VMULPS/VDIVPS/VMINPS 返回 0、
+#   VANDPS 低 lane 错、VCMPPS 误判、VPSHUFB/VSHUFPS 结果错、VCVT* 部分错），
+#   且 PFBT v1 无 YMM 高位字段（ymm= 缺省全 0）→ 三个 AVX case 不能作为 Unicorn
+#   真后端差分对象，本桥显式跳过。
+# 本桥把这 8 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
+# FMA3 / x87 / AVX 的正确性由 FVECT3/FVECT4/FVECT5/FVECT6/FVECT7 期望值表（Python
+# 独立复算 + libm / 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 /
+# 0059 / 0060 / 0061 已登记「FMA3 / x87 / AVX 无 Unicorn 真后端」）。
 # 跳过清单是白名单：只允许这里列出的 case 名被跳过，其它 case 缺失会由
 # `cpu-diff --foreign` 的 cases 计数断言（110）暴露出来。
 UNICORN_UNSUPPORTED_CASES = frozenset(
@@ -63,6 +68,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         "vex_fma3_addsub",
         "x87_fpu_subset",
         "x87_fpu_cmp",
+        "avx_vex128_fp",
+        "avx_vex128_int",
+        "avx_vex128_convert",
     }
 )
 REGS = [

@@ -162,3 +162,18 @@
   FVECT6 6483 行（Python 独立复算 + 真机探针 6483/6483 一致）。
   **x87 仍无 Unicorn 真后端**（控制字 PC/RC 不生效、PFBT v1 无 x87 状态字段），与 FMA3 同口径。
 - 下一步按本 ADR 的顺序：**AVX 最后**（需先改 `Cpu.xmm` 类型；Unicorn 不支持 AVX → 期望值源用真机探针 + 权威表）。
+
+## 0.61.0 进度注记（2026-12-24）
+
+- **AVX 过渡段首拍落地**（0.61.0，ADR 0061）：VEX 前缀补齐 `C5` 2 字节 + `C4` 3 字节（R/X/B/vvvv 反转位、W、L、pp、map 1/2/3；`L=1` 显式 Fault）；
+  `Cpu` 新增 `ymm_hi: [u128; 16]` 与 `vex_vvvv`；`BackendState`/PFBT 可选 `ymm=`/`vvvv=`；约 57 个 VEX.128 形态：
+  `VMOVAPS/UPS/DQA/DQU/D/DQ/SS/SD/Q`、`VADD/VSUB/VMUL/VDIV/VSQRT` × PS/PD/SS/SD、`VAND/VANDN/VOR/VXOR` × PS/PD、
+  `VMIN/VMAX` × PS/PD/SS/SD、`VCMP` × PS/PD/SS/SD、`VUCOMI/VCOMI`、`VCVT*`（5A/5B/E6/2A/2C/2D）、`VPSHUF*`/`VSHUFPS/PD`、
+  `VPEXTRW/VPINSRW/VMOVMSK*`、`VZEROUPPER` 与全部 66 前缀整数 XMM 指令（复用 legacy `_with_lhs` 骨架，第一源=vvvv）。
+- `PANOPT-FVECT7` 510 行 digest `0x16352a86567c884c`（Python 独立复算 + 传统 SSE 真机探针 510/510；
+  沙箱 CPU 有 `avx` 无 `osxsave` → AVX 指令 SIGILL，故探针改用同语义旧式 SSE 形态）。
+- **Unicorn 2.1.4 的 VEX.128 译码有大量缺陷**（VADDSS 高半丢 vvvv、VMULPS/VDIVPS 误 0、VANDPS/VCMPPS/VPSHUFB/VSHUFPS 错、
+  VZEROUPPER 对 XMM 无效）→ 桥白名单 5→8（`skipped 8 unicorn-unsupported`）；真后端差分仍 110/110 语义档相等、严格档 3990 全 KnownNoise。
+- 差分 case 115→**118** + d42 四条；`opcode_coverage` 仍 210；全量 728→**734**；12 条 golden 零漂移；发布点 0.61.0。
+- 下一步（仍未做）：VEX.256/YMM 高半的读写语义、AVX2、`VPERMILPS/PD`/`VTESTPS/PD`/`VBROADCAST*`/`VEXTRACTF128` 等；
+  **WP3.7 整体仍未达成**，M3 仍 3/8，AC-11 ⚠️。

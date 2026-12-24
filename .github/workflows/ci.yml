@@ -126,18 +126,22 @@ jobs:
           # 0.57.0 / 0.58.0：Unicorn 2.1.4 对 VEX FMA3 报 UC_ERR_INSN_INVALID（真后端能力
           # 缺失，不是编码错误）。0.59.0：Unicorn 的 x87 控制字 PC/RC 不生效且 PFBT v1
           # 无 x87 状态字段，x87 不能作真后端差分。0.60.0 的 x87_fpu_cmp（比较/条件码/
-          # FILD/FIST/FISTTP）同属 x87 子集。桥接脚本显式跳过 vex_fma3_scalar /
-          # vex_fma3_packed / vex_fma3_addsub / x87_fpu_subset / x87_fpu_cmp 五个 case
-          # （白名单，stderr 打出 skipped），因此真后端差分仍是 110 case 全相等；FMA3 的
-          # 正确性由 FVECT3/FVECT4 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
+          # FILD/FIST/FISTTP）同属 x87 子集。0.61.0：Unicorn 2.1.4 的 VEX.128 译码有大量
+          # 语义缺陷（VADDSS 高半丢 vvvv、VMULPS/VDIVPS/VMINPS 误 0、VANDPS/VCMPPS/VPSHUFB
+          # 结果错等，实测），且 PFBT v1 无 YMM 高位字段，三个 AVX case 不能作真后端差分。
+          # 桥接脚本显式跳过 vex_fma3_scalar / vex_fma3_packed / vex_fma3_addsub /
+          # x87_fpu_subset / x87_fpu_cmp / avx_vex128_fp / avx_vex128_int / avx_vex128_convert
+          # 八个 case（白名单，stderr 打出 skipped），因此真后端差分仍是 110 case 全相等；
+          # FMA3 的正确性由 FVECT3/FVECT4 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
           # 5331 行表 + FVECT6 6483 行表（Python 独立复算 + 真机 x87 探针逐行一致）与
-          # float_vectors_x87* 测试保证（ADR 0057 / 0058 / 0059 / 0060：FMA3 / x87 无
-          # Unicorn 真后端）。
+          # float_vectors_x87* 测试、AVX 的正确性由 FVECT7 期望值表 + float_vectors_avx 测试
+          # 保证（ADR 0057 / 0058 / 0059 / 0060 / 0061：FMA3 / x87 / AVX 无 Unicorn 真后端）。
           test -f ./unicorn.pfbt
           ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_cmp' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 5 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub, x87_fpu_subset, x87_fpu_cmp'
+          ! grep -q '^CASE avx_vex128_' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 8 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub, x87_fpu_subset, x87_fpu_cmp, avx_vex128_fp, avx_vex128_int, avx_vex128_convert'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
@@ -1505,16 +1509,18 @@ jobs:
           PANOPT_BIN: ../target/release/panopt
           PANOPT_LIB: ../target/release/libpanopt_capi.so
         run: python3 -m unittest discover -s tests -v
-      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2 / 0.59.0 FVECT5 / 0.60.0 FVECT6，不重跑生成器）
+      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2 / 0.59.0 FVECT5 / 0.60.0 FVECT6 / 0.61.0 FVECT7，不重跑生成器）
         run: |
           python3 -m py_compile differential/float_vectors.py differential/float_vectors_ext.py \
-            differential/float_vectors_x87.py differential/float_vectors_x87_cmp.py
+            differential/float_vectors_x87.py differential/float_vectors_x87_cmp.py \
+            differential/float_vectors_avx.py
           python3 differential/float_vectors.py --verify differential/float_vectors.json
           python3 differential/float_vectors_ext.py --verify differential/float_vectors_ext.json
           python3 differential/float_vectors_x87.py --verify differential/float_vectors_x87.json
           python3 differential/float_vectors_x87_cmp.py --verify differential/float_vectors_x87_cmp.json
+          python3 differential/float_vectors_avx.py --verify differential/float_vectors_avx.json
           cargo test -p panopt-cpu --test float_vectors --test float_vectors_ext \
-            --test float_vectors_x87 --test float_vectors_x87_cmp
+            --test float_vectors_x87 --test float_vectors_x87_cmp --test float_vectors_avx
       - name: Gate 5d · 10 个可运行示例
         working-directory: python
         env:
