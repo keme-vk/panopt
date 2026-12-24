@@ -235,7 +235,7 @@ def main() -> int:
         Path(__file__).resolve().parent.parent / "target" / "debug" / "panopt"
     )
     cases = emit_cases(panopt)
-    skipped = [c["name"] for c in cases if c["name"] in UNICORN_UNSUPPORTED_CASES]
+    skipped = sorted(c["name"] for c in cases if c["name"] in UNICORN_UNSUPPORTED_CASES)
     runnable = [c for c in cases if c["name"] not in UNICORN_UNSUPPORTED_CASES]
     text = "".join(
         part if i == 0 else part.replace(f"{SCHEMA}\n", "", 1)

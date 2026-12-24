@@ -141,7 +141,7 @@ jobs:
           ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_cmp' ./unicorn.pfbt
           ! grep -q '^CASE avx_vex128_' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 8 unicorn-unsupported: vex_fma3_scalar, vex_fma3_packed, vex_fma3_addsub, x87_fpu_subset, x87_fpu_cmp, avx_vex128_fp, avx_vex128_int, avx_vex128_convert'
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 8 unicorn-unsupported: avx_vex128_convert, avx_vex128_fp, avx_vex128_int, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
