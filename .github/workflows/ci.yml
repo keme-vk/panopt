@@ -138,15 +138,21 @@ jobs:
           # 0.64.0：avx_vex_perm_ext（VEX 0F38/0F3A 浮点洗牌/广播/混合/测试）在
           # Unicorn 2.1.4 执行 2 步即在 vpermilps ymm3,ymm0,ymm2 后停住（与解释器
           # 6 处差异），跳过；正确性由 PANOPT-FVECT9 448 行表 + 真机精确编码汇编逐行复核保证。
+          # 0.65.0：AVX2 256 位整数洗牌/广播/混合同样执行 2 步即停；正确性由
+          # PANOPT-FVECT10 552 行表 + 真机精确编码汇编逐行复核保证。
+          # 0.66.0：AVX2 256 位变量移位同样执行 2 步即停；正确性由
+          # PANOPT-FVECT11 480 行表 + 真机精确编码汇编逐行复核保证。
           # 桥接脚本显式跳过 vex_fma3_scalar / vex_fma3_packed / vex_fma3_addsub /
           # x87_fpu_subset / x87_fpu_cmp / avx_vex128_fp / avx_vex128_int / avx_vex128_convert /
-          # avx_vex256_fp / fma3_ymm_packed / avx_vex_perm_ext 十一个 case（白名单，stderr 打出 skipped），
+          # avx_vex256_fp / fma3_ymm_packed / avx_vex_perm_ext / avx2_int_perm /
+          # avx2_varshift 十三个 case（白名单，stderr 打出 skipped），
           # 因此真后端差分仍是 110 case 全相等；
           # FMA3 的正确性由 FVECT3/FVECT4/FVECT8 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
           # 5331 行表 + FVECT6 6483 行表（Python 独立复算 + 真机 x87 探针逐行一致）与
           # float_vectors_x87* 测试、AVX 的正确性由 FVECT7 期望值表 + float_vectors_avx 测试、
-          # VEX 0F38/0F3A 的正确性由 FVECT9 期望值表 + float_vectors_avx_perm 测试
-          # 保证（ADR 0057..0064：FMA3 / x87 / AVX 无 Unicorn 真后端）。
+          # VEX 0F38/0F3A 的正确性由 FVECT9 期望值表 + float_vectors_avx_perm 测试、
+          # AVX2 洗牌/广播/混合与变量移位由 FVECT10/FVECT11 表 + 对应契约测试
+          # 保证（ADR 0057..0066：FMA3 / x87 / AVX / AVX2 无 Unicorn 真后端）。
           test -f ./unicorn.pfbt
           ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
@@ -156,7 +162,8 @@ jobs:
           ! grep -q '^CASE fma3_ymm_packed' ./unicorn.pfbt
           ! grep -q '^CASE avx_vex_perm_ext' ./unicorn.pfbt
           ! grep -q '^CASE avx2_int_perm' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 12 unicorn-unsupported: avx2_int_perm, avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
+          ! grep -q '^CASE avx2_varshift' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 13 unicorn-unsupported: avx2_int_perm, avx2_varshift, avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \

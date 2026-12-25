@@ -2492,10 +2492,11 @@ impl Cpu {
         }
     }
 
-    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0：VEX 0F38 map：VPSHUFB（00）、VPERMILPS/PD
-    /// 寄存器形式（0C/0D）、VTESTPS/PD（0E/0F）、VBROADCASTSS/SD/F128（18/19/1A）、
-    /// AVX2 VPERMD（36）、VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、
-    /// VPBROADCASTB/W（78/79）；其余未实现。
+    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0 / 0.66.0：VEX 0F38 map：VPSHUFB（00）、
+    /// VPERMILPS/PD 寄存器形式（0C/0D）、VTESTPS/PD（0E/0F）、
+    /// VBROADCASTSS/SD/F128（18/19/1A）、AVX2 VPERMD（36）、
+    /// VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、VPBROADCASTB/W（78/79）、
+    /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
         vex: VexPrefix,
@@ -2514,6 +2515,7 @@ impl Cpu {
             (1, 0x36 | 0x58 | 0x59 | 0x5a | 0x78 | 0x79) => {
                 self.exec_vex_avx2_perm(vex, 2, op, c, rex, mem, start)
             }
+            (1, 0x45..=0x47) => self.exec_vex_avx2_varshift(vex, op, c, rex, mem, start),
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX 0F38 pp={} op={op:02X} 未实现", vex.pp_name()))
@@ -2940,6 +2942,61 @@ impl Cpu {
             }
             _ => reject(self),
         }
+    }
+
+    /// 0.66.0 / WP3.7：AVX2 256 位变量移位统一骨架（FVECT11 / ADR 0066）。
+    ///
+    /// 语义角色按 GNU as 精确编码 + 真机黑盒逐族标定：
+    /// - VEX.256/128，map=2（0F38）、pp=66、L=0/1、无 imm8；
+    ///   vvvv=data，rm=count（寄存器或内存源），dst=ModRM.reg。
+    /// - VPSLLVD（0F38 47 W=0）、VPSLLVQ（0F38 47 W=1）；
+    ///   VPSRLVD（0F38 45 W=0）、VPSRLVQ（0F38 45 W=1）；
+    ///   VPSRAVD（0F38 46 W=0；W=1 为非法形态，真机 #UD）。
+    /// - 左移/逻辑右移：count >= lane bits 时结果为 0（不做硬件 count 截断）。
+    /// - 算术右移：等效 count = min(count, lane bits - 1)；正数右移为 0、
+    ///   负数右移符号位填满。
+    /// - L=0 写 XMM 并清零 YMM 高半；所有形态均不写 EFLAGS。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vex_avx2_varshift(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} 未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 || (op == 0x46 && vex.w) {
+            return reject(self);
+        }
+        let bits = if vex.w { 64 } else { 32 };
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 变量移位 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let dst = reg as usize;
+        let vv = self.vex_vvvv as usize;
+        let (cnt_lo, cnt_hi) = match self.read_src_vex(mem, &rm, rip_next, vex.l) {
+            Ok(v) => v,
+            Err(e) => return Exec::Fault(e),
+        };
+        self.xmm[dst] = avx2_varshift_128(self.xmm[vv], cnt_lo, op, bits);
+        self.ymm_hi[dst] = if vex.l {
+            avx2_varshift_128(self.ymm_hi[vv], cnt_hi, op, bits)
+        } else {
+            0
+        };
+        Exec::Normal
     }
 
     /// 0.64.0：VEX 0F38/0F3A 的第二源（ModRM.r/m）：按 L 读 128/256 位。
@@ -9273,6 +9330,43 @@ fn avx2_broadcast(word: u128, width: u32, l: bool) -> (u128, u128) {
         v |= w << (width * i);
     }
     (v, if l { v } else { 0 })
+}
+
+/// 0.66.0：AVX2 变量移位单个 128 位半（op=0x45 逻辑右移、0x46 算术右移、0x47 左移）。
+fn avx2_varshift_128(data: u128, count: u128, op: u8, bits: u32) -> u128 {
+    let lane_mask = (1u128 << bits) - 1;
+    let mut out = 0u128;
+    for i in 0..(128 / bits) {
+        let d = (data >> (bits * i)) & lane_mask;
+        let c = (count >> (bits * i)) & lane_mask;
+        let v = match op {
+            0x47 => {
+                if c >= bits as u128 {
+                    0
+                } else {
+                    (d << c) & lane_mask
+                }
+            }
+            0x45 => {
+                if c >= bits as u128 {
+                    0
+                } else {
+                    d >> c
+                }
+            }
+            0x46 => {
+                let shift = c.min((bits - 1) as u128) as u32;
+                if bits == 32 {
+                    ((d as u32 as i32) >> shift) as u32 as u128
+                } else {
+                    ((d as u64 as i64) >> shift) as u64 as u128
+                }
+            }
+            _ => unreachable!("avx2_varshift_128 仅接受 0x45/0x46/0x47"),
+        };
+        out |= v << (bits * i);
+    }
+    out
 }
 
 #[cfg(test)]

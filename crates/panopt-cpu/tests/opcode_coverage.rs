@@ -6045,3 +6045,82 @@ fn vex_avx2_int_perm_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_varshift_semantic_anchors() {
+    // 0.66.0：AVX2 变量移位语义锚点（完整 480 行见 FVECT11 / ADR 0066）。
+    let dword = |v: [u32; 4]| -> u128 {
+        (v[0] as u128) | ((v[1] as u128) << 32) | ((v[2] as u128) << 64) | ((v[3] as u128) << 96)
+    };
+    // 1) VPSLLVD ymm0, ymm1, ymm2（c4 e2 75 47 c2）：count>=32 饱和为 0。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x47, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = dword([1, 0x8000_0000, 0x1234_5678, 0xFFFF_FFFF]);
+        c_.ymm_hi[1] = u128::MAX;
+        c_.xmm[2] = dword([3, 1, 32, 33]);
+    });
+    halted(&s, "VPSLLVD");
+    assert_eq!(c.xmm[0], dword([8, 0, 0, 0]));
+    assert_eq!(c.ymm_hi[0], u128::MAX);
+    assert!(c.unsupported_opcodes.is_empty());
+
+    // 2) VPSLLVQ ymm0, ymm1, ymm2（c4 e2 f5 47 c2）：64 位 lane，count>=64 饱和为 0。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xF5, 0x47, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 1u128 | (0x8000_0000_0000_0000u128 << 64);
+        c_.xmm[2] = 63u128 | (64u128 << 64);
+    });
+    halted(&s, "VPSLLVQ");
+    assert_eq!(c.xmm[0], 0x8000_0000_0000_0000u128);
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 3) VPSRLVD ymm0, ymm1, ymm2（c4 e2 75 45 c2）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x45, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = dword([0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 1]);
+        c_.xmm[2] = dword([31, 32, 4, 33]);
+    });
+    halted(&s, "VPSRLVD");
+    assert_eq!(c.xmm[0], dword([1, 0, 0x0123_4567, 0]));
+
+    // 4) VPSRLVQ ymm0, ymm1, ymm2（c4 e2 f5 45 c2）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xF5, 0x45, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x8000_0000_0000_0000u128 | (u128::MAX << 64);
+        c_.xmm[2] = 63u128 | (64u128 << 64);
+    });
+    halted(&s, "VPSRLVQ");
+    assert_eq!(c.xmm[0], 1);
+
+    // 5) VPSRAVD ymm0, ymm1, ymm2（c4 e2 75 46 c2）：count>=32 等效 31。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x46, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = dword([0x8000_0000, 0x8000_0000, 0x7FFF_FFFF, 0x7FFF_FFFF]);
+        c_.xmm[2] = dword([31, 32, 31, 33]);
+    });
+    halted(&s, "VPSRAVD");
+    assert_eq!(c.xmm[0], dword([0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0]));
+
+    // 6) L=0 写 XMM 清 YMM 高半（c4 e2 71 47 c2）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x47, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 1;
+        c_.ymm_hi[1] = u128::MAX;
+        c_.xmm[2] = 4;
+    });
+    halted(&s, "VPSLLVD xmm");
+    assert_eq!(c.xmm[0], 16);
+    assert_eq!(c.ymm_hi[0], 0);
+}
+
+#[test]
+fn vex_avx2_varshift_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC4, 0xE2, 0xF5, 0x46, 0xC2, 0xF4], "VPSRAVD W=1"),
+        (vec![0xC4, 0xE2, 0x74, 0x47, 0xC2, 0xF4], "VPSLLVD pp=none"),
+        (vec![0xC4, 0xE2, 0x76, 0x45, 0xC2, 0xF4], "VPSRLVD pp=F2"),
+        (vec![0xC4, 0xE2, 0x77, 0x47, 0xC2, 0xF4], "VPSLLVQ pp=F3"),
+        (vec![0xC4, 0xE2, 0xF1, 0x46, 0xC2, 0xF4], "VPSRAVD L=0 W=1"),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.65.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.66.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -45,6 +45,43 @@
 > （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 / 0057 / 0058 / 0059 / 0060 / 0061 / 0062 / 0063 / 0064）。
 
 
+
+
+## [0.66.0] · 2026-12-25 · AVX2 256 位变量移位 + FVECT11 期望值表
+
+### 1. 指令（5 个 opcode × L=0/1，ADR 0066）
+
+- `exec_vex_0f38` 扩展 `(1, 0x45..=0x47)` 进入 `exec_vex_avx2_varshift`，统一校验 `pp=66` 与
+  `VPSRAVD W=0`（非法形态 Fault + `unsupported_opcodes` 留痕）；新增纯函数 `avx2_varshift_128`。
+- `vvvv=data`、`rm=count`（寄存器或内存源），W 决定 32/64 位 lane，L=0 写 XMM 并清 YMM 高半，
+  所有形态不写 EFLAGS。覆盖 `VPSLLVD/Q`（0F38 47 W=0/1）、`VPSRLVD/Q`（0F38 45 W=0/1）、
+  `VPSRAVD`（0F38 46 W=0）。
+- 真机黑盒标定：左移/逻辑右移 count ≥ lane bits 结果为 0（不做硬件 count 截断）；
+  算术右移等效 count = `min(count, bits-1)`（负数符号位填满、正数归 0）；400 组随机模型核准 0 失配。
+
+### 2. FVECT11 期望值表（`PANOPT-FVECT11`）
+
+- `differential/float_vectors_avx2_varshift.py` → `float_vectors_avx2_varshift.json`：**480 行**
+  （10 个 op×L 变体 × 48 行，定向覆盖 count 0/1/bits−1/bits/bits+1 与负数 data），
+  digest `0x27d966d6404e6624`，行格式 `op|a|b|imm|expect|flags`（`imm`/`flags` 恒为 `-`）。
+- 独立 Python 逐 lane 模型生成；`--verify` 通过；`--host-probe` 真机逐行核对 **480/480 bad 0**
+  （并断言源寄存器未变与 EFLAGS 不变）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx2_varshift.rs` 4 条（480 行逐行驱动 + 7 种非法形态
+  Fault + 报表 + 内存源跨页 Fault 与 L=0 清高半）；`opcode_coverage.rs` +2 条（214→**216**）；
+  全量 debug / release 各 772→**780**。
+- 差分 case 122→**123**（`avx2_varshift` + `AVX2_VSHIFT_DATA` 0x260 字节，10 个输出块覆盖全部
+  5 个 opcode × L=0/1 含内存 count 源，逐字节对齐真机同编码汇编）+ d47 两条（`differential::` 73→**75**）；
+  `cpu-diff --verbose` `cases:123 steps:1217 diffs:0 equal:true`；`--inject` `equal:false`（diffs=679）。
+- Unicorn 2.1.4 执行 2 步即停 → 桥白名单 12→**13**（`skipped 13 unicorn-unsupported`），
+  可运行 case 仍 110，`--foreign` 110/110 语义档相等、严格档 3990 全 KnownNoise；CI Gate 3h 同步更新。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock` 0.65.0→**0.66.0**；`release/PANOPT-REL1.json` 重生成（仅 version/generator
+  变化，`golden_digest=0x34c07b816b4d3943` 12 条 golden 零漂移）；`panopt release --verify` → `ok:true`。
 
 ## [0.65.0] · 2026-12-25 · AVX2 256 位整数洗牌/广播/混合 + FVECT10 期望值表
 
