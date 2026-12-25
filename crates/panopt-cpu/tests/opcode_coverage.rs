@@ -6253,3 +6253,127 @@ fn vex_avx2_gather_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_maskmov_semantic_anchors() {
+    // 0.68.0：AVX2 掩码加载/存储语义锚点（完整 288 行见 FVECT13 / ADR 0068）。
+    let dword = |v: [u32; 4]| -> u128 {
+        (v[0] as u128) | ((v[1] as u128) << 32) | ((v[2] as u128) << 64) | ((v[3] as u128) << 96)
+    };
+    let qword = |v: [u64; 2]| -> u128 { (v[0] as u128) | ((v[1] as u128) << 64) };
+    let fill = |m: &mut GuestMemory| {
+        let data: Vec<u8> = (0..16u32)
+            .flat_map(|k| (0x1000u32 + 4 * k).to_le_bytes())
+            .collect();
+        m.write(0x9000, &data).unwrap();
+    };
+
+    // 1) vpmaskmovd ymm0, ymm1, [rsi]（c4 e2 75 8c 06）：32 位 lane，禁用 lane 清零目的。
+    let (c, m, s) = run_with(&[0xC4, 0xE2, 0x75, 0x8C, 0x06, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.xmm[0] = u128::MAX;
+        c_.ymm_hi[0] = u128::MAX;
+        c_.xmm[1] = dword([0x8000_0000, 0, 0x8000_0000, 0]);
+        c_.ymm_hi[1] = dword([0x8000_0000, 0, 0x8000_0000, 0]);
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPMASKMOVD ymm");
+    assert_eq!(c.xmm[0], dword([0x1000, 0, 0x1008, 0]));
+    assert_eq!(c.ymm_hi[0], dword([0x1010, 0, 0x1018, 0]));
+    assert_eq!(c.xmm[1], dword([0x8000_0000, 0, 0x8000_0000, 0]));
+    assert_eq!(c.flags, 0x202);
+    assert_eq!(m.read_u32(0x9000).unwrap(), 0x1000);
+    assert!(c.unsupported_opcodes.is_empty());
+
+    // 2) vpmaskmovq ymm0, ymm1, [rsi]（c4 e2 f5 8c 06）：64 位 lane，mask 位 bit63。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xF5, 0x8C, 0x06, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.xmm[0] = u128::MAX;
+        c_.xmm[1] = qword([u64::MAX, 0]);
+        c_.ymm_hi[1] = qword([1u64 << 63, 0]);
+    });
+    halted(&s, "VPMASKMOVQ ymm");
+    assert_eq!(c.xmm[0], qword([0x1004_0000_1000, 0]));
+    assert_eq!(c.ymm_hi[0], qword([0x1014_0000_1010, 0]));
+
+    // 3) vmaskmovps ymm store（c4 e2 75 2e 06）：禁用 lane 保留内存，源/掩码不变。
+    let (c, m, s) = run_with(&[0xC4, 0xE2, 0x75, 0x2E, 0x06, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.xmm[0] = dword([0xA000_0000; 4]);
+        c_.ymm_hi[0] = dword([0xB000_0000; 4]);
+        c_.xmm[1] = dword([0x8000_0000, 0, 0x8000_0000, 0]);
+        c_.ymm_hi[1] = dword([0x8000_0000, 0, 0x8000_0000, 0]);
+        c_.flags = 0x202;
+    });
+    halted(&s, "VMASKMOVPS store ymm");
+    assert_eq!(m.read_u32(0x9000).unwrap(), 0xA000_0000);
+    assert_eq!(m.read_u32(0x9004).unwrap(), 0x1004);
+    assert_eq!(m.read_u32(0x9008).unwrap(), 0xA000_0000);
+    assert_eq!(m.read_u32(0x901C).unwrap(), 0x101C);
+    assert_eq!(c.xmm[0], dword([0xA000_0000; 4]));
+    assert_eq!(c.ymm_hi[0], dword([0xB000_0000; 4]));
+    assert_eq!(c.flags, 0x202);
+
+    // 4) vmaskmovpd ymm store（c4 e2 75 2f 06）：64 位 lane、L=1。
+    let (_, m, s) = run_with(&[0xC4, 0xE2, 0x75, 0x2F, 0x06, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.xmm[0] = qword([0xA000_0000_0000_0001, 0]);
+        c_.ymm_hi[0] = qword([0, 0xB000_0000_0000_0003]);
+        c_.xmm[1] = qword([1u64 << 63, 0]);
+        c_.ymm_hi[1] = qword([0, 1u64 << 63]);
+    });
+    halted(&s, "VMASKMOVPD store ymm");
+    assert_eq!(m.read_u64(0x9000).unwrap(), 0xA000_0000_0000_0001);
+    assert_eq!(m.read_u64(0x9008).unwrap(), 0x100C_0000_1008);
+    assert_eq!(m.read_u64(0x9018).unwrap(), 0xB000_0000_0000_0003);
+
+    // 5) L=0 load 清 YMM 高 128 位（c4 e2 71 8c 06）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x8C, 0x06, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.xmm[0] = u128::MAX;
+        c_.ymm_hi[0] = u128::MAX;
+        c_.xmm[1] = dword([0x8000_0000; 4]);
+        c_.ymm_hi[1] = dword([0x8000_0000; 4]);
+    });
+    halted(&s, "VPMASKMOVD xmm");
+    assert_eq!(c.xmm[0], dword([0x1000, 0x1004, 0x1008, 0x100C]));
+    assert_eq!(c.ymm_hi[0], 0);
+}
+
+#[test]
+fn vex_avx2_maskmov_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0xC4, 0xE2, 0xFD, 0x2C, 0x06, 0xF4],
+            "VMASKMOVPS load W=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0xFD, 0x2D, 0x06, 0xF4],
+            "VMASKMOVPD load W=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0xFD, 0x2E, 0x06, 0xF4],
+            "VMASKMOVPS store W=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0xFD, 0x2F, 0x06, 0xF4],
+            "VMASKMOVPD store W=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x74, 0x8C, 0x06, 0xF4],
+            "VPMASKMOVD pp=none",
+        ),
+        (vec![0xC4, 0xE2, 0x76, 0x2E, 0x06, 0xF4], "VMASKMOVPS pp=F3"),
+        (
+            vec![0xC4, 0xE2, 0x75, 0x8C, 0xC6, 0xF4],
+            "VPMASKMOVD 寄存器形式 (mod=3)",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

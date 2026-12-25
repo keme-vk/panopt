@@ -99,6 +99,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.67.0：AVX2 256 位 gather → Unicorn 2.1.4 不支持 VSIB gather；
         # 正确性由 PANOPT-FVECT12（384 行）+ 真机精确编码复核。
         "avx2_gather",
+        # 0.68.0：AVX2 256 位掩码加载/存储 → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT13（288 行）+ 真机精确编码复核。
+        "avx2_maskmov",
     }
 )
 REGS = [

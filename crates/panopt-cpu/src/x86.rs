@@ -2492,11 +2492,12 @@ impl Cpu {
         }
     }
 
-    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0 / 0.66.0 / 0.67.0：VEX 0F38 map：VPSHUFB（00）、
+    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0 / 0.66.0 / 0.67.0 / 0.68.0：VEX 0F38 map：VPSHUFB（00）、
     /// VPERMILPS/PD 寄存器形式（0C/0D）、VTESTPS/PD（0E/0F）、
     /// VBROADCASTSS/SD/F128（18/19/1A）、AVX2 VPERMD（36）、
     /// VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、VPBROADCASTB/W（78/79）、
     /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）、
+    /// AVX2 掩码加载/存储 VPMASKMOVD/Q（8C）、VMASKMOVPS/PD load/store（2C/2D/2E/2F）、
     /// AVX2 gather VPGATHER*/VGATHER*（90/92）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
@@ -2517,6 +2518,9 @@ impl Cpu {
                 self.exec_vex_avx2_perm(vex, 2, op, c, rex, mem, start)
             }
             (1, 0x45..=0x47) => self.exec_vex_avx2_varshift(vex, op, c, rex, mem, start),
+            (1, 0x2c | 0x2d | 0x2e | 0x2f | 0x8c) => {
+                self.exec_vex_avx2_maskmov(vex, op, c, rex, mem, start)
+            }
             (1, 0x90 | 0x92) => self.exec_vex_avx2_gather(vex, op, c, rex, mem),
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
@@ -3119,6 +3123,107 @@ impl Cpu {
         self.ymm_hi[dst] = out_hi;
         self.xmm[vv] = 0;
         self.ymm_hi[vv] = 0;
+        Exec::Normal
+    }
+
+    /// 0.68.0：AVX2 256/128 位掩码加载/存储（VPMASKMOVD/Q、VMASKMOVPS/PD）。
+    ///
+    /// 真机黑盒标定（见 ADR 0068 / PANOPT-FVECT13）：
+    /// - op=0x8C（W=0/1）与 0x2C/0x2D（load，W=0）、0x2E/0x2F（store，W=0）共 12 形态；
+    ///   浮点形态 W=1 与 pp≠1 在宿主真机 #UD → 显式 Fault + `unsupported_opcodes`；
+    /// - 32 位 lane 掩码位 bit31（0x8C W=0 / 0x2C / 0x2E），
+    ///   64 位 lane 掩码位 bit63（0x8C W=1 / 0x2D / 0x2F）；
+    /// - load 禁用 lane 清零目的对应 lane（与 gather 保留 dst 不同）且不访存；
+    ///   store 禁用 lane 保留内存且不访存；源/掩码向量均不修改；不写 EFLAGS；
+    /// - L=0 写 XMM 并清 YMM 高半；寄存器形式（mod=3）非法。
+    fn exec_vex_avx2_maskmov(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} 掩码加载/存储形态未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 || (op != 0x8c && vex.w) {
+            return reject(self);
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 maskmov ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let addr = match self.op_addr(&rm, rip_next) {
+            Some(a) => a,
+            None => return reject(self),
+        };
+        let is_store = matches!(op, 0x2e | 0x2f);
+        let lane_bits = if op == 0x2d || op == 0x2f || (op == 0x8c && vex.w) {
+            64
+        } else {
+            32
+        };
+        let lane_bytes = lane_bits / 8;
+        let lanes = (if vex.l { 256 } else { 128 }) / lane_bits;
+        let dst = reg as usize;
+        let vv = self.vex_vvvv as usize;
+        let mask_lo = self.xmm[vv];
+        let mask_hi = if vex.l { self.ymm_hi[vv] } else { 0 };
+        let src_lo = self.xmm[dst];
+        let src_hi = if vex.l { self.ymm_hi[dst] } else { 0 };
+        let mut out_lo = 0u128;
+        let mut out_hi = 0u128;
+        for i in 0..lanes {
+            let bit = lane_bits * i + (lane_bits - 1);
+            let enabled = if bit < 128 {
+                (mask_lo >> bit) & 1
+            } else {
+                (mask_hi >> (bit - 128)) & 1
+            };
+            if enabled == 0 {
+                continue;
+            }
+            let shift = lane_bits * i;
+            let lane = if shift < 128 {
+                (src_lo >> shift) & ((1u128 << lane_bits) - 1)
+            } else {
+                (src_hi >> (shift - 128)) & ((1u128 << lane_bits) - 1)
+            };
+            let ea = addr.wrapping_add((i * lane_bytes) as u64);
+            let mut buf = [0u8; 8];
+            if is_store {
+                buf[..lane_bytes].copy_from_slice(&lane.to_le_bytes()[..lane_bytes]);
+                if let Err(e) = mem.write(ea, &buf[..lane_bytes]) {
+                    return Exec::Fault(format!("VEX AVX2 maskmov 内存写入失败: {e}"));
+                }
+            } else {
+                if let Err(e) = mem.read(ea, &mut buf[..lane_bytes]) {
+                    return Exec::Fault(format!("VEX AVX2 maskmov 内存读取失败: {e}"));
+                }
+                let word = u64::from_le_bytes(buf) as u128;
+                if shift + lane_bits <= 128 {
+                    let lane_mask = ((1u128 << lane_bits) - 1) << shift;
+                    out_lo = (out_lo & !lane_mask) | ((word << shift) & lane_mask);
+                } else {
+                    let sh = shift - 128;
+                    let lane_mask = ((1u128 << lane_bits) - 1) << sh;
+                    out_hi = (out_hi & !lane_mask) | ((word << sh) & lane_mask);
+                }
+            }
+        }
+        if !is_store {
+            self.xmm[dst] = out_lo;
+            self.ymm_hi[dst] = out_hi;
+        }
         Exec::Normal
     }
 
