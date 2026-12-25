@@ -63,10 +63,14 @@ BACKEND = "unicorn-x86_64"
 # 同属 VEX FMA3 → Unicorn 2.1.4 报 UC_ERR_INSN_INVALID，本桥显式跳过；期望值由新增的
 # PANOPT-FVECT8（2016 行，Python fractions 独立复算 + 宿主 libm 抽样 + 真机同编码汇编
 # 2016/2016 全等）与 float_vectors_fma256 测试保证。
-# 本桥把这 10 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
-# FMA3 / x87 / AVX 的正确性由 FVECT3/FVECT4/FVECT5/FVECT6/FVECT7/FVECT8 期望值表（Python
-# 独立复算 + libm / 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056 / 0057 / 0058 /
-# 0059 / 0060 / 0061 / 0062 / 0063 已登记「FMA3 / x87 / AVX 无 Unicorn 真后端」）。
+# 0.64.0：VEX 0F38/0F3A 浮点洗牌/广播/混合/测试（avx_vex_perm_ext）在 Unicorn 2.1.4
+# 上执行 2 步即在 vpermilps ymm3,ymm0,ymm2 后停住（rip=0x10000a，与解释器 32 步
+# 产生 6 处差异），不能作真后端差分；正确性由 PANOPT-FVECT9（448 行，独立 Python
+# 逐 lane 模型 + 真机精确编码探针 448/448 全等）与 float_vectors_avx_perm 测试保证。
+# 本桥把这 11 个 case 显式跳过（不写进 PFBT），并在 stderr 打出跳过清单；
+# FMA3 / x87 / AVX 的正确性由 FVECT3..FVECT9 期望值表（Python 独立复算 + libm /
+# 真机探针交叉验证）与 Rust 逐位测试保证（ADR 0056..0064 已登记「FMA3 / x87 / AVX
+# 无 Unicorn 真后端」）。
 # 跳过清单是白名单：只允许这里列出的 case 名被跳过，其它 case 缺失会由
 # `cpu-diff --foreign` 的 cases 计数断言（110）暴露出来。
 UNICORN_UNSUPPORTED_CASES = frozenset(
@@ -83,6 +87,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.63.0：FMA3 的 YMM 形态（VEX.256 打包）同属 VEX FMA3 → Unicorn 2.1.4 报
         # UC_ERR_INSN_INVALID；正确性由 PANOPT-FVECT8（2016 行）+ 真机同编码汇编复核。
         "fma3_ymm_packed",
+        # 0.64.0：VEX 0F38/0F3A 浮点洗牌/广播/混合/测试 → Unicorn 2.1.4 执行 2 步即停，
+        # 与解释器 6 处差异；正确性由 PANOPT-FVECT9（448 行）+ 真机精确编码复核。
+        "avx_vex_perm_ext",
     }
 )
 REGS = [

@@ -5847,3 +5847,96 @@ fn x87_empty_and_full_stack_fault_fail_closed() {
     assert_eq!(c.x87_sw & 0x41, 0x41, "栈溢出置 IE|SF");
     assert_eq!(c.x87_top, 0, "溢出前 8 槽已压满，TOP 环绕到 0");
 }
+
+#[test]
+fn vex_0f38_0f3a_perm_ext_semantic_anchors() {
+    // 0.64.0：VEX 0F38/0F3A 浮点洗牌/广播/混合/测试的语义锚点（完整 448 行见 FVECT9）。
+    // 1) VPERMILPS ymm0, ymm1, 0x1B：每半 lane0←3, lane1←2, lane2←1, lane3←0。
+    let src: u128 = (0x1003u128 << 96) | (0x1002u128 << 64) | (0x1001u128 << 32) | 0x1000u128;
+    let hi: u128 = (0x1007u128 << 96) | (0x1006u128 << 64) | (0x1005u128 << 32) | 0x1004u128;
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x7D, 0x04, 0xC1, 0x1B, 0xF4], |c_, _| {
+        c_.xmm[1] = src;
+        c_.ymm_hi[1] = hi;
+    });
+    halted(&s, "VPERMILPS ymm imm8");
+    let out_lo: u128 = (0x1000u128 << 96) | (0x1001u128 << 64) | (0x1002u128 << 32) | 0x1003u128;
+    let out_hi: u128 = (0x1004u128 << 96) | (0x1005u128 << 64) | (0x1006u128 << 32) | 0x1007u128;
+    assert_eq!(c.xmm[0], out_lo, "低半 lane0←3,lane1←2,lane2←1,lane3←0");
+    assert_eq!(c.ymm_hi[0], out_hi, "高半使用相同 4 个 2-bit 选择子");
+    assert!(c.unsupported_opcodes.is_empty());
+
+    // 2) VTESTPS xmm0, xmm1：a=+0/负号交替、b 符号位与 a 不交 → CF=1,ZF=1；不写目的。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x79, 0x0E, 0xC1, 0xF4], |c_, _| {
+        c_.xmm[0] = 0x8000_0000u128; // lane0 负
+        c_.xmm[1] = 0x0000_0001u128; // lane0 正且非零 → (~a)&b 符号位=0，a&b 符号位=0
+        c_.flags = 0x44; // ZF|PF 初值，应被清理
+    });
+    halted(&s, "VTESTPS xmm");
+    assert_eq!(c.xmm[0], 0x8000_0000u128, "VTEST 不写目的");
+    assert_eq!(c.flags & (CF | ZF | PF | AF | SF | OF), CF | ZF);
+
+    // 3) VBROADCASTSS ymm0, [rdi]：4 字节内存源复制到 8 个 32 位 lane。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x18, 0x07, 0xF4], |_, m_| {
+        m_.write(0x9100, &0xDEAD_BEEFu32.to_le_bytes()).unwrap();
+    });
+    halted(&s, "VBROADCASTSS ymm");
+    assert_eq!(c.xmm[0], 0xdead_beef_dead_beef_dead_beef_dead_beef);
+    assert_eq!(c.ymm_hi[0], c.xmm[0]);
+
+    // 4) VEXTRACTF128 [rdi], ymm1, 1：取源高 128，写 16 字节内存。
+    let (_, m, s) = run_with(&[0xC4, 0xE3, 0x7D, 0x19, 0x0F, 0x01, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+        c_.ymm_hi[1] = 0x2222_2222_2222_2222_2222_2222_2222_2222;
+    });
+    halted(&s, "VEXTRACTF128 mem");
+    let mut buf = [0u8; 16];
+    m.read(0x9100, &mut buf).unwrap();
+    assert_eq!(
+        u128::from_le_bytes(buf),
+        0x2222_2222_2222_2222_2222_2222_2222_2222
+    );
+
+    // 5) VPERM2F128 ymm0, ymm1, ymm2, 0x08：lo 清零、hi 取 vvvv.lo。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x75, 0x06, 0xC1, 0x08, 0xF4], |c_, _| {
+        c_.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA;
+        c_.xmm[2] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+    });
+    halted(&s, "VPERM2F128");
+    assert_eq!(c.xmm[0], 0);
+    assert_eq!(c.ymm_hi[0], 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA);
+}
+
+#[test]
+fn vex_0f38_0f3a_perm_ext_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC4, 0xE2, 0x71, 0x0E, 0xE1, 0xF4], "VTESTPS vvvv!=0"),
+        (
+            vec![0xC4, 0xE3, 0x75, 0x19, 0xC8, 0x00, 0xF4],
+            "VEXTRACTF128 vvvv!=0",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x79, 0x06, 0xC1, 0x00, 0xF4],
+            "VPERM2F128 L=0",
+        ),
+        (vec![0xC4, 0xE2, 0x79, 0x19, 0x07, 0xF4], "VBROADCASTSD L=0"),
+        (
+            vec![0xC4, 0xE2, 0x7D, 0x18, 0xC0, 0xF4],
+            "VBROADCASTSS ymm reg",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x7E, 0x04, 0xC1, 0x00, 0xF4],
+            "VPERMILPS W=1",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x7A, 0x04, 0xC1, 0x00, 0xF4],
+            "VPERMILPS pp=F3",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

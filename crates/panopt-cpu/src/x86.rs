@@ -2268,6 +2268,7 @@ impl Cpu {
         match vex.map {
             1 => self.exec_vex_0f(vex, rex, op, c, mem, start),
             2 => self.exec_vex_0f38(vex, rex, op, c, mem, start),
+            3 => self.exec_vex_0f3a(vex, rex, op, c, mem, start),
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX map={} op={op:02X} 未实现", vex.map))
@@ -2491,7 +2492,8 @@ impl Cpu {
         }
     }
 
-    /// 0.61.0 / 0.62.0：VEX 0F38 map：VPSHUFB（00，L=0/1）、其余未实现。
+    /// 0.61.0 / 0.62.0 / 0.64.0：VEX 0F38 map：VPSHUFB（00）、VPERMILPS/PD 寄存器形式
+    /// （0C/0D）、VTESTPS/PD（0E/0F）、VBROADCASTSS/SD/F128（18/19/1A）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
         vex: VexPrefix,
@@ -2504,9 +2506,340 @@ impl Cpu {
         match (vex.pp, op) {
             (1, 0x00) if vex.l => self.exec_vex_pshufb_256(c, rex, mem, start),
             (1, 0x00) => self.exec_vex_pshufb(c, rex, mem, start),
+            (1, 0x0c | 0x0d | 0x0e | 0x0f | 0x18 | 0x19 | 0x1a) => {
+                self.exec_vex_perm_ext(vex, 2, op, c, rex, mem, start)
+            }
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX 0F38 pp={} op={op:02X} 未实现", vex.pp_name()))
+            }
+        }
+    }
+
+    /// 0.64.0：VEX 0F3A map：VPERMILPS/PD imm8（04/05）、VPERM2F128（06）、
+    /// VBLENDPS/PD（0C/0D）、VINSERTF128/VEXTRACTF128（18/19）；其余未实现。
+    fn exec_vex_0f3a(
+        &mut self,
+        vex: VexPrefix,
+        rex: u8,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        match (vex.pp, op) {
+            (1, 0x04 | 0x05 | 0x06 | 0x0c | 0x0d | 0x18 | 0x19) => {
+                self.exec_vex_perm_ext(vex, 3, op, c, rex, mem, start)
+            }
+            _ => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault(format!("VEX 0F3A pp={} op={op:02X} 未实现", vex.pp_name()))
+            }
+        }
+    }
+
+    /// 0.64.0 / WP3.7：VEX 0F38/0F3A 浮点洗牌/广播/混合/测试统一骨架。
+    ///
+    /// 语义角色按 GNU as 精确编码 + 真机黑盒逐族标定（FVECT9 / ADR 0064）：
+    /// - VPERMILPS/PD 寄存器形式（0F38 0C/0D）：data=vvvv、idx=rm；
+    ///   PS 逐 lane 取 idx&3，PD 逐 lane 取 (idx>>1)&1（每 128 位半独立）。
+    /// - VPERMILPS/PD imm8 形式（0F3A 04/05）：源=rm；PS 每 lane 取 imm8[2i+1:2i]，
+    ///   PD 每 lane 取 imm8[i]（每半独立）。
+    /// - VTESTPS/PD（0F38 0E/0F）：vvvv 必须为 0；第一源=vvvv、第二源=rm；
+    ///   ZF=(a&b) 无符号位，CF=((~a)&b) 无符号位，其余算术标志清零，不写目的。
+    /// - VBROADCAST*（0F38 18/19/1A）：内存源；18 允许 L=0/1（L=0 亦允许寄存器），
+    ///   19/1A 仅 L=1 且仅内存。
+    /// - VPERM2F128（0F3A 06）：lo=imm8[3]?0:[vvvv0,vvvv1,rm0,rm1][imm8[1:0]]，
+    ///   hi=imm8[7]?0:[...][imm8[5:4]]；imm8[2]/[6] 忽略。
+    /// - VBLENDPS/PD（0F3A 0C/0D）：lane i 取 rm 当 imm8[i]=1，否则取 vvvv。
+    /// - VINSERTF128/VEXTRACTF128（0F3A 18/19）：imm8[0] 选半；VEXTRACTF128
+    ///   的源是 ModRM.reg、目的是 ModRM.rm（vvvv 必须为 0）。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vex_perm_ext(
+        &mut self,
+        vex: VexPrefix,
+        map: u8,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F{:02X} pp={} W={} L={} op={op:02X} 未实现",
+                map,
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 || vex.w {
+            return reject(self);
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX 0F38/0F3A ModRM 截断".into()),
+        };
+        let imm = if map == 3 {
+            match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX 0F3A 缺 imm8".into()),
+            }
+        } else {
+            0
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let vv = self.vex_vvvv as usize;
+        let l = vex.l;
+        let dst_reg = reg as usize;
+
+        match (map, op) {
+            // ---- 0F38：VPERMILPS/PD 寄存器形式 ----
+            (2, 0x0c | 0x0d) => {
+                let (src_lo, src_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let is_pd = op == 0x0d;
+                let (dlo, dhi) = (self.xmm[vv], self.ymm_hi[vv]);
+                self.xmm[dst_reg] = if is_pd {
+                    vpermilpd_reg_128(dlo, src_lo)
+                } else {
+                    vpermilps_reg_128(dlo, src_lo)
+                };
+                self.ymm_hi[dst_reg] = if l {
+                    if is_pd {
+                        vpermilpd_reg_128(dhi, src_hi)
+                    } else {
+                        vpermilps_reg_128(dhi, src_hi)
+                    }
+                } else {
+                    0
+                };
+                Exec::Normal
+            }
+            // ---- 0F38：VTESTPS/PD（vvvv 必须为 0）----
+            (2, 0x0e | 0x0f) => {
+                if vex.vvvv != 0 {
+                    return reject(self);
+                }
+                let (src_lo, src_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let bits = if op == 0x0f { 64 } else { 32 };
+                let (cf0, zf0) = vtest_flags_128(self.xmm[0], src_lo, bits);
+                let (cf, zf) = if l {
+                    let (cf1, zf1) = vtest_flags_128(self.ymm_hi[0], src_hi, bits);
+                    (cf0 && cf1, zf0 && zf1)
+                } else {
+                    (cf0, zf0)
+                };
+                let mut f = 0u64;
+                if cf {
+                    f |= CF;
+                }
+                if zf {
+                    f |= ZF;
+                }
+                self.flags = (self.flags & !(ZF | PF | CF | OF | SF | AF)) | f;
+                Exec::Normal
+            }
+            // ---- 0F38：VBROADCASTSS / SD / F128（内存源）----
+            (2, 0x18..=0x1a) => {
+                let nbytes = match op {
+                    0x18 if !l => 4,
+                    0x18 => 4,
+                    0x19 if l => 8,
+                    0x1a if l => 16,
+                    _ => return reject(self),
+                };
+                if matches!(rm, Operand::Reg(_)) && !(op == 0x18 && !l) {
+                    // SDM：VEX.256 的 VBROADCAST 仅允许内存源
+                    return reject(self);
+                }
+                let word = match self.read_vex_bytes(mem, &rm, rip_next, nbytes) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                match op {
+                    0x18 => {
+                        // VBROADCASTSS：32 位字复制到全部 4/8 个 lane
+                        let w = word & 0xffff_ffff;
+                        let v = w | (w << 32) | (w << 64) | (w << 96);
+                        self.xmm[dst_reg] = v;
+                        self.ymm_hi[dst_reg] = if l { v } else { 0 };
+                    }
+                    0x19 => {
+                        // VBROADCASTSD：64 位字复制到全部 4 个 lane
+                        let w = word & 0xffff_ffff_ffff_ffff;
+                        let v = w | (w << 64);
+                        self.xmm[dst_reg] = v;
+                        self.ymm_hi[dst_reg] = v;
+                    }
+                    _ => {
+                        // VBROADCASTF128：128 位复制到两个 128 位半
+                        self.xmm[dst_reg] = word;
+                        self.ymm_hi[dst_reg] = word;
+                    }
+                }
+                Exec::Normal
+            }
+            // ---- 0F3A：VPERMILPS/PD imm8（源=rm）----
+            (3, 0x04 | 0x05) => {
+                let (src_lo, src_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let is_pd = op == 0x05;
+                self.xmm[dst_reg] = if is_pd {
+                    vpermilpd_imm_128(src_lo, imm)
+                } else {
+                    vpermilps_imm_128(src_lo, imm)
+                };
+                self.ymm_hi[dst_reg] = if l {
+                    // VPERMILPD ymm：4 个 64 位 lane 的选择子是 imm8[3:0]，
+                    // 高半 lane2/3 对应 imm8[2]/imm8[3] → 传 imm>>2；
+                    // VPERMILPS ymm：两半各用 imm8 的 4 个 2-bit 选择子（imm8[7:0]）。
+                    if is_pd {
+                        vpermilpd_imm_128(src_hi, imm >> 2)
+                    } else {
+                        vpermilps_imm_128(src_hi, imm)
+                    }
+                } else {
+                    0
+                };
+                Exec::Normal
+            }
+            // ---- 0F3A：VPERM2F128（L=1）----
+            (3, 0x06) if l => {
+                let (src_lo, src_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (vlo, vhi) = (self.xmm[vv], self.ymm_hi[vv]);
+                let pick = |k: u8| -> u128 {
+                    match k {
+                        0 => vlo,
+                        1 => vhi,
+                        2 => src_lo,
+                        _ => src_hi,
+                    }
+                };
+                let lo = if imm & 0x08 != 0 { 0 } else { pick(imm & 3) };
+                let hi = if imm & 0x80 != 0 {
+                    0
+                } else {
+                    pick((imm >> 4) & 3)
+                };
+                self.xmm[dst_reg] = lo;
+                self.ymm_hi[dst_reg] = hi;
+                Exec::Normal
+            }
+            // ---- 0F3A：VBLENDPS/PD ----
+            (3, 0x0c | 0x0d) => {
+                let (src_lo, src_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let bits = if op == 0x0d { 64 } else { 32 };
+                let (vlo, vhi) = (self.xmm[vv], self.ymm_hi[vv]);
+                // VBLENDPS/PD ymm：lane 0..7 / 0..3 依次取 imm8[0..7] / imm8[0..3]，
+                // 即低半用 imm 低 `128/bits` 位，高半用紧接的 `128/bits` 位。
+                let half_shift = 128 / bits;
+                self.xmm[dst_reg] = vblend_imm_128(vlo, src_lo, imm, bits);
+                self.ymm_hi[dst_reg] = if l {
+                    vblend_imm_128(vhi, src_hi, imm >> half_shift, bits)
+                } else {
+                    0
+                };
+                Exec::Normal
+            }
+            // ---- 0F3A：VINSERTF128（L=1，只用 rm 的低 128 位）----
+            (3, 0x18) if l => {
+                let (src_lo, _) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (vlo, vhi) = (self.xmm[vv], self.ymm_hi[vv]);
+                let (lo, hi) = if imm & 1 == 0 {
+                    (src_lo, vhi)
+                } else {
+                    (vlo, src_lo)
+                };
+                self.xmm[dst_reg] = lo;
+                self.ymm_hi[dst_reg] = hi;
+                Exec::Normal
+            }
+            // ---- 0F3A：VEXTRACTF128（L=1；源=ModRM.reg、目的=ModRM.rm）----
+            (3, 0x19) if l => {
+                if vex.vvvv != 0 {
+                    return reject(self);
+                }
+                let val = if imm & 1 == 0 {
+                    self.xmm[dst_reg]
+                } else {
+                    self.ymm_hi[dst_reg]
+                };
+                match self.write_xmm(mem, &rm, rip_next, val) {
+                    Ok(()) => {
+                        if let Operand::Reg(i) = rm {
+                            self.ymm_hi[i as usize] = 0;
+                        }
+                        Exec::Normal
+                    }
+                    Err(e) => Exec::Fault(e),
+                }
+            }
+            _ => reject(self),
+        }
+    }
+
+    /// 0.64.0：VEX 0F38/0F3A 的第二源（ModRM.r/m）：按 L 读 128/256 位。
+    /// L=0 时高半恒 0（调用方写目的时清 YMM 高半）。
+    fn read_src_vex(
+        &self,
+        mem: &GuestMemory,
+        op: &Operand,
+        rip_next: u64,
+        l: bool,
+    ) -> Result<(u128, u128), String> {
+        if l {
+            self.read_ymm(mem, op, rip_next)
+        } else {
+            Ok((self.read_xmm(mem, op, rip_next)?, 0))
+        }
+    }
+
+    /// 0.64.0：从 VEX 广播源读 `nbytes`（4/8/16）字节并按小端组装。
+    /// 寄存器源取 `xmm` 低 `nbytes`，内存源不要求对齐（与 VMOVDQU 一致）。
+    fn read_vex_bytes(
+        &self,
+        mem: &GuestMemory,
+        op: &Operand,
+        rip_next: u64,
+        nbytes: usize,
+    ) -> Result<u128, String> {
+        match op {
+            Operand::Reg(i) => {
+                let v = self.xmm[*i as usize];
+                Ok(match nbytes {
+                    4 => v & 0xffff_ffff,
+                    8 => v & 0xffff_ffff_ffff_ffff,
+                    16 => v,
+                    _ => return Err(format!("VEX 广播寄存器源宽度非法: {nbytes}")),
+                })
+            }
+            _ => {
+                let a = self
+                    .op_addr(op, rip_next)
+                    .ok_or_else(|| "VEX 广播源地址无效".to_string())?;
+                let mut buf = [0u8; 16];
+                mem.read(a, &mut buf[..nbytes])
+                    .map_err(|e| format!("VEX 广播内存读取失败: {e}"))?;
+                Ok(u128::from_le_bytes(buf))
             }
         }
     }
@@ -8639,6 +8972,89 @@ fn fma_packed_128(op2: u8, a: u128, b: u128, c: u128, is_sd: bool) -> u128 {
         out |= ((r as u128) & mask) << sh;
     }
     out
+}
+
+// ---- 0.64.0 / WP3.7：VEX 0F38/0F3A 128 位单半纯函数 ----
+// 256 位形态对低/高两半各调一次（每半的 lane 选择索引从 0 重新开始），
+// 与 FVECT9 独立 Python 语义模型逐 lane 对齐；真机黑盒标定见 ADR 0064。
+
+/// VPERMILPS 寄存器形式：data=vvvv、idx=rm，逐 32 位 lane 取 `idx & 3`。
+fn vpermilps_reg_128(data: u128, idx: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..4 {
+        let sel = (((idx >> (32 * i)) & 3) as usize) * 32;
+        out |= ((data >> sel) & 0xffff_ffff) << (32 * i);
+    }
+    out
+}
+
+/// VPERMILPD 寄存器形式：data=vvvv、idx=rm，逐 64 位 lane 取 `(idx >> 1) & 1`。
+fn vpermilpd_reg_128(data: u128, idx: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..2 {
+        let sel = ((((idx >> (64 * i)) >> 1) & 1) as usize) * 64;
+        out |= ((data >> sel) & 0xffff_ffff_ffff_ffff) << (64 * i);
+    }
+    out
+}
+
+/// VPERMILPS imm8 形式：源=rm，lane i 取 `imm8[2i+1:2i]`。
+fn vpermilps_imm_128(src: u128, imm: u8) -> u128 {
+    let mut out = 0u128;
+    for i in 0..4 {
+        let sel = (((imm >> (2 * i)) & 3) as usize) * 32;
+        out |= ((src >> sel) & 0xffff_ffff) << (32 * i);
+    }
+    out
+}
+
+/// VPERMILPD imm8 形式：源=rm，lane i 取 `imm8[i]`（bit stride=1，非 2）。
+fn vpermilpd_imm_128(src: u128, imm: u8) -> u128 {
+    let mut out = 0u128;
+    for i in 0..2 {
+        let sel = (((imm >> i) & 1) as usize) * 64;
+        out |= ((src >> sel) & 0xffff_ffff_ffff_ffff) << (64 * i);
+    }
+    out
+}
+
+/// VBLENDPS/VBLENDPD：lane i 取 `b` 当 `imm8[i]=1`，否则取 `a`（PS/PD 均 bit stride=1）。
+fn vblend_imm_128(a: u128, b: u128, imm: u8, bits: u32) -> u128 {
+    let n = 128 / bits as usize;
+    let mask = if bits == 64 {
+        0xffff_ffff_ffff_ffffu128
+    } else {
+        0xffff_ffffu128
+    };
+    let mut out = 0u128;
+    for i in 0..n {
+        let sh = bits as usize * i;
+        let v = if (imm >> i) & 1 != 0 { b } else { a };
+        out |= ((v >> sh) & mask) << sh;
+    }
+    out
+}
+
+/// VTESTPS/VTESTPD 单半标志：返回 `(CF, ZF)`。
+/// `ZF=1` 当且仅当所有参与 lane 无 `(a_sign & b_sign)`；
+/// `CF=1` 当且仅当所有参与 lane 无 `((~a_sign) & b_sign)`。
+fn vtest_flags_128(a: u128, b: u128, bits: u32) -> (bool, bool) {
+    let sign = 1u128 << (bits - 1);
+    let mask = (1u128 << bits) - 1;
+    let n = 128 / bits as usize;
+    let (mut cf, mut zf) = (true, true);
+    for i in 0..n {
+        let sh = bits as usize * i;
+        let av = (a >> sh) & mask;
+        let bv = (b >> sh) & mask;
+        if (av & bv) & sign != 0 {
+            zf = false;
+        }
+        if ((!av) & bv) & sign != 0 {
+            cf = false;
+        }
+    }
+    (cf, zf)
 }
 
 #[cfg(test)]
