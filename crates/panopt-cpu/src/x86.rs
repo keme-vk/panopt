@@ -2492,8 +2492,10 @@ impl Cpu {
         }
     }
 
-    /// 0.61.0 / 0.62.0 / 0.64.0：VEX 0F38 map：VPSHUFB（00）、VPERMILPS/PD 寄存器形式
-    /// （0C/0D）、VTESTPS/PD（0E/0F）、VBROADCASTSS/SD/F128（18/19/1A）；其余未实现。
+    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0：VEX 0F38 map：VPSHUFB（00）、VPERMILPS/PD
+    /// 寄存器形式（0C/0D）、VTESTPS/PD（0E/0F）、VBROADCASTSS/SD/F128（18/19/1A）、
+    /// AVX2 VPERMD（36）、VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、
+    /// VPBROADCASTB/W（78/79）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
         vex: VexPrefix,
@@ -2509,6 +2511,9 @@ impl Cpu {
             (1, 0x0c | 0x0d | 0x0e | 0x0f | 0x18 | 0x19 | 0x1a) => {
                 self.exec_vex_perm_ext(vex, 2, op, c, rex, mem, start)
             }
+            (1, 0x36 | 0x58 | 0x59 | 0x5a | 0x78 | 0x79) => {
+                self.exec_vex_avx2_perm(vex, 2, op, c, rex, mem, start)
+            }
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX 0F38 pp={} op={op:02X} 未实现", vex.pp_name()))
@@ -2516,8 +2521,9 @@ impl Cpu {
         }
     }
 
-    /// 0.64.0：VEX 0F3A map：VPERMILPS/PD imm8（04/05）、VPERM2F128（06）、
-    /// VBLENDPS/PD（0C/0D）、VINSERTF128/VEXTRACTF128（18/19）；其余未实现。
+    /// 0.64.0 / 0.65.0：VEX 0F3A map：VPERMILPS/PD imm8（04/05）、VPERM2F128（06）、
+    /// VBLENDPS/PD（0C/0D）、VINSERTF128/VEXTRACTF128（18/19）、AVX2 VPERMQ（00）、
+    /// VPBLENDD（02）、VPERM2I128（46）；其余未实现。
     fn exec_vex_0f3a(
         &mut self,
         vex: VexPrefix,
@@ -2531,6 +2537,7 @@ impl Cpu {
             (1, 0x04 | 0x05 | 0x06 | 0x0c | 0x0d | 0x18 | 0x19) => {
                 self.exec_vex_perm_ext(vex, 3, op, c, rex, mem, start)
             }
+            (1, 0x00 | 0x02 | 0x46) => self.exec_vex_avx2_perm(vex, 3, op, c, rex, mem, start),
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX 0F3A pp={} op={op:02X} 未实现", vex.pp_name()))
@@ -2797,6 +2804,144 @@ impl Cpu {
         }
     }
 
+    /// 0.65.0 / WP3.7：AVX2 256 位整数洗牌/广播/混合统一骨架（FVECT10 / ADR 0065）。
+    ///
+    /// 语义角色按 GNU as 精确编码 + 真机黑盒逐族标定：
+    /// - VPERMD（0F38 36，L=1、W=0）：data=rm（256 位全局 8 选 1）、idx=vvvv，sel=idx&7。
+    /// - VPERMQ（0F3A 00，L=1、vvvv=0、W 任意）：源=rm 全 256 位 4 个 qword；
+    ///   低半用 imm[3:0]、高半用 imm[7:4]，半内 qword0=sel(imm[1:0])、qword1=sel(imm[3:2])。
+    /// - VPERM2I128（0F3A 46，L=1、W=0）：[vvvv.lo,vvvv.hi,rm.lo,rm.hi]，
+    ///   lo=imm[3]?0:表[imm[1:0]]，hi=imm[7]?0:表[imm[5:4]]，imm[2]/[6] 忽略。
+    /// - VPBLENDD（0F3A 02，L=0/1、W=0）：lane i 取 rm 当 imm8[i]=1，否则 vvvv；
+    ///   高半传 imm>>4。
+    /// - VPBROADCASTB/W/D/Q（0F38 78/79/58/59，L=0/1、W=0、vvvv=0）：
+    ///   取 rm 低 1/2/4/8 字节或等宽内存源广播；L=0 清 YMM 高半。
+    /// - VBROADCASTI128（0F38 5A，L=1、W=0、vvvv=0、仅内存源）：低 128 复制到高 128。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vex_avx2_perm(
+        &mut self,
+        vex: VexPrefix,
+        map: u8,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F{:02X} pp={} W={} L={} vvvv={} op={op:02X} 未实现",
+                map,
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8,
+                vex.vvvv
+            ))
+        };
+        if vex.pp != 1 {
+            return reject(self);
+        }
+        let l = vex.l;
+        let vv = self.vex_vvvv as usize;
+        let valid = match (map, op) {
+            (2, 0x36) => l && !vex.w,
+            (2, 0x58 | 0x59 | 0x78 | 0x79) => !vex.w && vv == 0,
+            (2, 0x5a) => l && !vex.w && vv == 0,
+            (3, 0x00) => l && vv == 0,
+            (3, 0x02) => !vex.w,
+            (3, 0x46) => l && !vex.w,
+            _ => false,
+        };
+        if !valid {
+            return reject(self);
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 整数扩展 ModRM 截断".into()),
+        };
+        let imm = if map == 3 {
+            match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX 0F3A 缺 imm8".into()),
+            }
+        } else {
+            0
+        };
+        if (map, op) == (2, 0x5a) && !matches!(rm, Operand::Mem(_)) {
+            return reject(self);
+        }
+        let rip_next = start.wrapping_add(c.p as u64);
+        let dst = reg as usize;
+        match (map, op) {
+            (2, 0x36) => {
+                // VPERMD：data=rm（全 256 位 8 选 1），idx=vvvv。
+                let (b_lo, b_hi) = match self.read_ymm(mem, &rm, rip_next) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (lo, hi) = avx2_vpermd(self.xmm[vv], self.ymm_hi[vv], b_lo, b_hi);
+                self.xmm[dst] = lo;
+                self.ymm_hi[dst] = hi;
+                Exec::Normal
+            }
+            (3, 0x00) => {
+                // VPERMQ：源=rm 全 256 位 4 个 qword，低半用 imm[3:0]、高半用 imm[7:4]。
+                let (s_lo, s_hi) = match self.read_ymm(mem, &rm, rip_next) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (lo, hi) = avx2_vpermq(s_lo, s_hi, imm);
+                self.xmm[dst] = lo;
+                self.ymm_hi[dst] = hi;
+                Exec::Normal
+            }
+            (3, 0x46) => {
+                // VPERM2I128：两半从 [vvvv.lo,vvvv.hi,rm.lo,rm.hi] 选择或清零。
+                let (b_lo, b_hi) = match self.read_ymm(mem, &rm, rip_next) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (lo, hi) = avx2_vperm2i128(self.xmm[vv], self.ymm_hi[vv], b_lo, b_hi, imm);
+                self.xmm[dst] = lo;
+                self.ymm_hi[dst] = hi;
+                Exec::Normal
+            }
+            (3, 0x02) => {
+                // VPBLENDD：逐 dword 按 imm8 选 rm/vvvv，高半用 imm>>4。
+                let (b_lo, b_hi) = match self.read_src_vex(mem, &rm, rip_next, l) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                self.xmm[dst] = avx2_vpblendd_128(self.xmm[vv], b_lo, imm);
+                self.ymm_hi[dst] = if l {
+                    avx2_vpblendd_128(self.ymm_hi[vv], b_hi, imm >> 4)
+                } else {
+                    0
+                };
+                Exec::Normal
+            }
+            (2, 0x78 | 0x79 | 0x58 | 0x59 | 0x5a) => {
+                let nbytes = match op {
+                    0x78 => 1,
+                    0x79 => 2,
+                    0x58 => 4,
+                    0x59 => 8,
+                    _ => 16,
+                };
+                let word = match self.read_vex_bytes(mem, &rm, rip_next, nbytes) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                };
+                let (lo, hi) = avx2_broadcast(word, (8 * nbytes) as u32, l);
+                self.xmm[dst] = lo;
+                self.ymm_hi[dst] = hi;
+                Exec::Normal
+            }
+            _ => reject(self),
+        }
+    }
+
     /// 0.64.0：VEX 0F38/0F3A 的第二源（ModRM.r/m）：按 L 读 128/256 位。
     /// L=0 时高半恒 0（调用方写目的时清 YMM 高半）。
     fn read_src_vex(
@@ -2826,6 +2971,8 @@ impl Cpu {
             Operand::Reg(i) => {
                 let v = self.xmm[*i as usize];
                 Ok(match nbytes {
+                    1 => v & 0xff,
+                    2 => v & 0xffff,
                     4 => v & 0xffff_ffff,
                     8 => v & 0xffff_ffff_ffff_ffff,
                     16 => v,
@@ -9055,6 +9202,77 @@ fn vtest_flags_128(a: u128, b: u128, bits: u32) -> (bool, bool) {
         }
     }
     (cf, zf)
+}
+
+/// 0.65.0：VPERMD 全局 8 选 1（data=rm，idx=vvvv，每 lane 取 idx&7）。
+fn avx2_vpermd(idx_lo: u128, idx_hi: u128, data_lo: u128, data_hi: u128) -> (u128, u128) {
+    let data = [data_lo, data_hi];
+    let idx = [idx_lo, idx_hi];
+    let mut out = [0u128; 2];
+    for h in 0..2 {
+        let mut v = 0u128;
+        for i in 0..4 {
+            let sel = ((idx[h] >> (32 * i)) & 7) as usize;
+            let lane = (data[sel / 4] >> (32 * (sel % 4))) & 0xffff_ffff;
+            v |= lane << (32 * i);
+        }
+        out[h] = v;
+    }
+    (out[0], out[1])
+}
+
+/// 0.65.0：VPERMQ 从 256 位源的 4 个 qword 中选；低半用 imm[3:0]、高半用 imm[7:4]。
+fn avx2_vpermq(src_lo: u128, src_hi: u128, imm: u8) -> (u128, u128) {
+    let words = [src_lo, src_hi];
+    let q = |sel: usize| -> u128 { (words[sel / 2] >> (64 * (sel % 2))) & 0xffff_ffff_ffff_ffff };
+    let lo = q((imm & 3) as usize) | (q(((imm >> 2) & 3) as usize) << 64);
+    let hi = q(((imm >> 4) & 3) as usize) | (q(((imm >> 6) & 3) as usize) << 64);
+    (lo, hi)
+}
+
+/// 0.65.0：VPERM2I128 两半选择；imm[3]/[7] 清零，imm[2]/[6] 忽略。
+fn avx2_vperm2i128(a_lo: u128, a_hi: u128, b_lo: u128, b_hi: u128, imm: u8) -> (u128, u128) {
+    let table = [a_lo, a_hi, b_lo, b_hi];
+    let lo = if imm & 0x08 != 0 {
+        0
+    } else {
+        table[(imm & 3) as usize]
+    };
+    let hi = if imm & 0x80 != 0 {
+        0
+    } else {
+        table[((imm >> 4) & 3) as usize]
+    };
+    (lo, hi)
+}
+
+/// 0.65.0：VPBLENDD 单个 128 位半逐 dword 混合（imm8[i]=1 取 b）。
+fn avx2_vpblendd_128(a: u128, b: u128, imm: u8) -> u128 {
+    let mut out = 0u128;
+    for i in 0..4 {
+        let mask = 0xffff_ffffu128 << (32 * i);
+        out |= if (imm >> i) & 1 != 0 {
+            b & mask
+        } else {
+            a & mask
+        };
+    }
+    out
+}
+
+/// 0.65.0：VPBROADCASTB/W/D/Q 与 VBROADCASTI128 的广播填充。
+fn avx2_broadcast(word: u128, width: u32, l: bool) -> (u128, u128) {
+    let mask = if width == 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    };
+    let w = word & mask;
+    let mut v = 0u128;
+    for i in 0..(128 / width) {
+        v |= w << (width * i);
+    }
+    (v, if l { v } else { 0 })
 }
 
 #[cfg(test)]

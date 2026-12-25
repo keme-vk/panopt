@@ -5940,3 +5940,108 @@ fn vex_0f38_0f3a_perm_ext_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_int_perm_semantic_anchors() {
+    // 0.65.0：AVX2 整数洗牌/广播/混合语义锚点（完整 552 行见 FVECT10）。
+    // 1) VPERMD ymm0, ymm1, ymm2：data=rm（全 256 位 8 选 1），idx=vvvv。
+    let idx: u128 = (0x0000_0007u128 << 96) | 0x0000_0001u128;
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x36, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = idx;
+        c_.xmm[2] = (0x23u128 << 96) | (0x22u128 << 64) | (0x21u128 << 32) | 0x20u128;
+        c_.ymm_hi[2] = (0x27u128 << 96) | (0x26u128 << 64) | (0x25u128 << 32) | 0x24u128;
+    });
+    halted(&s, "VPERMD");
+    // idx 低半 dword0=1、dword1=0、dword2=0、dword3=7；高半全 0。
+    assert_eq!(
+        c.xmm[0],
+        (0x27u128 << 96) | (0x20u128 << 64) | (0x20u128 << 32) | 0x21u128
+    );
+    assert_eq!(c.ymm_hi[0], 0x0000_0020_0000_0020_0000_0020_0000_0020u128);
+    assert!(c.unsupported_opcodes.is_empty());
+
+    // 2) VPERMQ ymm0, ymm2, 0x1B：低半 q0←3,q1←2；高半 q0←1,q1←0。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0xFD, 0x00, 0xC2, 0x1B, 0xF4], |c_, _| {
+        c_.xmm[2] = (0x21u128 << 64) | 0x20u128;
+        c_.ymm_hi[2] = (0x23u128 << 64) | 0x22u128;
+    });
+    halted(&s, "VPERMQ");
+    assert_eq!(c.xmm[0], (0x22u128 << 64) | 0x23u128);
+    assert_eq!(c.ymm_hi[0], (0x20u128 << 64) | 0x21u128);
+
+    // 3) VPERM2I128 ymm0, ymm1, ymm2, 0x08：lo 清零，hi 取 vvvv.lo。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x75, 0x46, 0xC2, 0x08, 0xF4], |c_, _| {
+        c_.xmm[1] = 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA;
+        c_.xmm[2] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+    });
+    halted(&s, "VPERM2I128");
+    assert_eq!(c.xmm[0], 0);
+    assert_eq!(c.ymm_hi[0], 0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA);
+
+    // 4) VPBLENDD ymm0, ymm1, ymm2, 0x0F：低半全取 rm，高半全取 vvvv。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x75, 0x02, 0xC2, 0x0F, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x1111;
+        c_.ymm_hi[1] = 0x3333;
+        c_.xmm[2] = 0x2222;
+        c_.ymm_hi[2] = 0x4444;
+    });
+    halted(&s, "VPBLENDD");
+    assert_eq!(c.xmm[0], 0x2222);
+    assert_eq!(c.ymm_hi[0], 0x3333);
+
+    // 5) VPBROADCASTD ymm0, [rdi]：4 字节内存源复制到 8 个 dword。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x58, 0x07, 0xF4], |_, m_| {
+        m_.write(0x9100, &0xDEAD_BEEFu32.to_le_bytes()).unwrap();
+    });
+    halted(&s, "VPBROADCASTD");
+    assert_eq!(c.xmm[0], 0xdead_beef_dead_beef_dead_beef_dead_beef);
+    assert_eq!(c.ymm_hi[0], c.xmm[0]);
+
+    // 6) VBROADCASTI128 ymm0, [rdi]：16 字节内存源复制到两个 128 位半。
+    let src128: u128 = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00;
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x5A, 0x07, 0xF4], |_, m_| {
+        m_.write(0x9100, &src128.to_le_bytes()).unwrap();
+    });
+    halted(&s, "VBROADCASTI128");
+    assert_eq!(c.xmm[0], src128);
+    assert_eq!(c.ymm_hi[0], src128);
+}
+
+#[test]
+fn vex_avx2_int_perm_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC4, 0xE2, 0x71, 0x36, 0xC2, 0xF4], "VPERMD L=0"),
+        (
+            vec![0xC4, 0xE3, 0xF5, 0x00, 0xC2, 0x1B, 0xF4],
+            "VPERMQ vvvv!=0",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x71, 0x46, 0xC2, 0x21, 0xF4],
+            "VPERM2I128 L=0",
+        ),
+        (
+            vec![0xC4, 0xE3, 0xF5, 0x02, 0xC2, 0x5A, 0xF4],
+            "VPBLENDD W=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x75, 0x78, 0xC2, 0xF4],
+            "VPBROADCASTB vvvv!=0",
+        ),
+        (vec![0xC4, 0xE2, 0xFD, 0x58, 0xC2, 0xF4], "VPBROADCASTD W=1"),
+        (
+            vec![0xC4, 0xE2, 0x7D, 0x5A, 0xC2, 0xF4],
+            "VBROADCASTI128 reg",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x79, 0x5A, 0x07, 0xF4],
+            "VBROADCASTI128 L=0",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

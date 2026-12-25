@@ -90,6 +90,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.64.0：VEX 0F38/0F3A 浮点洗牌/广播/混合/测试 → Unicorn 2.1.4 执行 2 步即停，
         # 与解释器 6 处差异；正确性由 PANOPT-FVECT9（448 行）+ 真机精确编码复核。
         "avx_vex_perm_ext",
+        # 0.65.0：AVX2 256 位整数洗牌/广播/混合 → Unicorn 2.1.4 同样执行 2 步即停，
+        # 与解释器 6 处差异；正确性由 PANOPT-FVECT10（552 行）+ 真机精确编码复核。
+        "avx2_int_perm",
     }
 )
 REGS = [

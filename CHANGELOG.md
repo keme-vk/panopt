@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.64.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.65.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -44,6 +44,47 @@
 > C ABI / `PanoptResult` / 事件 schema 布局零变化，ABI 不跟随 crate 版本递增
 > （ADR 0001 / 0009 / 0010 / 0011 / 0012 / 0013 / 0014 / 0015 / 0016 / 0017 / 0018 / 0019 / 0020 / 0021 / 0022 / 0023 / 0024 / 0025 / 0026 / 0027 / 0028 / 0029 / 0030 / 0031 / 0032 / 0033 / 0034 / 0035 / 0036 / 0037 / 0038 / 0039 / 0040 / 0041 / 0042 / 0043 / 0044 / 0045 / 0046 / 0047 / 0048 / 0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 / 0056 / 0057 / 0058 / 0059 / 0060 / 0061 / 0062 / 0063 / 0064）。
 
+
+
+## [0.65.0] · 2026-12-25 · AVX2 256 位整数洗牌/广播/混合 + FVECT10 期望值表
+
+### 1. 指令（10 个形态族，ADR 0065）
+
+- `exec_vex_0f38` 扩展 `(1, 0x36 | 0x58 | 0x59 | 0x5a | 0x78 | 0x79)`，`exec_vex_0f3a` 扩展
+  `(1, 0x00 | 0x02 | 0x46)`，统一进 `exec_vex_avx2_perm`（pp=66，L/W/vvvv 与来源强校验，
+  非法形态 Fault + `unsupported_opcodes` 留痕）；`read_vex_bytes` 扩到 1/2/4/8/16 字节，
+  新增 `avx2_vpermd`/`avx2_vpermq`/`avx2_vperm2i128`/`avx2_vpblendd_128`/`avx2_broadcast` 五个纯函数。
+- 覆盖 `VPERMD`（0F38 36，data=rm、idx=vvvv、每 dword 取 `idx&7`）、`VPERMQ`（0F3A 00，
+  vvvv=0、W 任意、源=rm 全 256 位 4 个 qword、低半 `imm[3:0]` 高半 `imm[7:4]`）、
+  `VPERM2I128`（0F3A 46，`imm[3]`/`[7]` 清零、`imm[1:0]`/`[5:4]` 选择）、
+  `VPBLENDD`（0F3A 02，逐 dword `imm8[i]=1` 取 rm、高半 `imm>>4`）、
+  `VPBROADCASTB/W/D/Q`（0F38 78/79/58/59，寄存器或等宽内存源）、
+  `VBROADCASTI128`（0F38 5A，仅 L=1 内存 m128）共 10 个形态族。
+- 编码由 GNU as 精确汇编反汇编核准；语义由宿主 mmap 执行器 + 独立 `.s` 逐族黑盒枚举标定。
+  特别标定：`VPERMD` 与 0.64.0 `VPERMILPS` 寄存器形式**操作数角色相反**；`VPERMQ` 从整个
+  256 位源选择而非每半独立；`VPERMQ` W=0/1 真机等价。
+
+### 2. FVECT10 期望值表（`PANOPT-FVECT10`）
+
+- `differential/float_vectors_avx2_perm.py` → `float_vectors_avx2_perm.json`：**552 行**，
+  digest `0x0c2dd092820303f5`，行格式 `op|a|b|imm|expect|flags`（`a`=vvvv、`b`=rm 或内存源、flags 恒 `-`）。
+- 独立 Python 逐 lane 模型生成；`--verify` 通过；`--host-probe` 真机逐行核对 **552/552 bad 0**。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx2_perm.rs` 4 条（552 行逐行驱动 + 12 种非法形态
+  Fault + 报表 + 内存源跨页 Fault + `VPERMQ` W=0 等价）；`opcode_coverage.rs` +2 条
+  （212→**214**）；全量 debug 764→**772**。
+- 差分 case 121→**122**（`avx2_int_perm` + `AVX2_INT_DATA` 0x200 字节，10 个形态族全入链、
+  10 个输出块逐字节对齐真机同编码汇编）+ d46 两条（`differential::` 71→**73**）；
+  `cpu-diff --verbose` `cases:122 steps:1191 diffs:0 equal:true`；`--inject` `equal:false`（diffs=654）。
+- Unicorn 2.1.4 执行 2 步即停（6 处差异）→ 桥白名单 11→**12**（`skipped 12 unicorn-unsupported`），
+  可运行 case 仍 110，`--foreign` 110/110 语义档相等、严格档 3990 全 KnownNoise；CI Gate 3h 同步更新。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock` 0.64.0→**0.65.0**；`release/PANOPT-REL1.json` 重生成（仅 version/generator
+  变化，`golden_digest=0x34c07b816b4d3943` 12 条 golden 零漂移）；`panopt release --verify` → `ok:true`。
 
 ## [0.64.0] · 2026-12-25 · AVX VEX 0F38/0F3A 浮点洗牌/广播/混合/测试 + FVECT9 期望值表
 

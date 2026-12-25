@@ -155,7 +155,8 @@ jobs:
           ! grep -q '^CASE avx_vex256_fp' ./unicorn.pfbt
           ! grep -q '^CASE fma3_ymm_packed' ./unicorn.pfbt
           ! grep -q '^CASE avx_vex_perm_ext' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 11 unicorn-unsupported: avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
+          ! grep -q '^CASE avx2_int_perm' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 12 unicorn-unsupported: avx2_int_perm, avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
