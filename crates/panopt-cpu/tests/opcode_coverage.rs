@@ -6377,3 +6377,86 @@ fn vex_avx2_maskmov_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_extend_semantic_anchors() {
+    // 0.69.0：AVX2 窄到宽符号/零扩展搬移语义锚点（完整 576 行见 FVECT14 / ADR 0069）。
+    let m = |m: &mut GuestMemory| {
+        let raw: [u8; 16] = [
+            0x80, 0x7F, 0x00, 0xFF, 0x81, 0x01, 0xFE, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0x80,
+        ];
+        m.write(0x9000, &raw).unwrap();
+    };
+
+    // 1) vpmovsxbw ymm0, [rsi]（c4 e2 7d 20 06）：16 字节 → 16×16 符号扩展。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x20, 0x06, 0xF4], |c_, m_| {
+        m(m_);
+        c_.xmm[0] = u128::MAX;
+        c_.ymm_hi[0] = u128::MAX;
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPMOVSXBW ymm");
+    assert_eq!(c.xmm[0], 0x0000_fffe_0001_ff81_ffff_0000_007f_ff80u128);
+    assert_eq!(c.ymm_hi[0], 0xff80_0070_0060_0050_0040_0030_0020_0010u128);
+    assert_eq!(c.flags, 0x202);
+
+    // 2) vpmovzxbd xmm0, xmm2（c4 e2 79 31 c2）：4 字节 → 4×32 零扩展，L=0 清高半。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x79, 0x31, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[2] = 0x0000_FF80_7F80u128;
+        c_.xmm[0] = u128::MAX;
+        c_.ymm_hi[0] = u128::MAX;
+    });
+    halted(&s, "VPMOVZXBD xmm");
+    assert_eq!(c.xmm[0], 0x0000_00ff_0000_0080_0000_007f_0000_0080u128);
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 3) vpmovsxbq ymm0, xmm2（c4 e2 7d 22 c2）：4 字节 → 4×64 符号扩展（跨 128 边界）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x22, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[2] = 0x0000_FF80_7F80u128;
+    });
+    halted(&s, "VPMOVSXBQ ymm");
+    assert_eq!(c.xmm[0], 0x0000_0000_0000_007f_ffff_ffff_ffff_ff80u128);
+    assert_eq!(c.ymm_hi[0], 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ff80u128);
+
+    // 4) vpmovzxdq ymm0, [rsi]（c4 e2 7d 35 06）：16 字节 → 4×64 零扩展。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x35, 0x06, 0xF4], |c_, m_| {
+        m(m_);
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPMOVZXDQ ymm");
+    assert_eq!(c.xmm[0], 0x0000_0000_00fe_0181_0000_0000_ff00_7f80u128);
+    assert_eq!(c.ymm_hi[0], 0x0000_0000_8070_6050_0000_0000_4030_2010u128);
+    assert_eq!(c.flags, 0x202);
+
+    // 5) VEX.W 忽略：W=1（c4 e2 fd 20 06）与 W=0 语义相同。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xFD, 0x20, 0x06, 0xF4], |_, m_| m(m_));
+    halted(&s, "VPMOVSXBW W=1");
+    assert_eq!(c.xmm[0], 0x0000_fffe_0001_ff81_ffff_0000_007f_ff80u128);
+    assert_eq!(c.ymm_hi[0], 0xff80_0070_0060_0050_0040_0030_0020_0010u128);
+    assert!(c.unsupported_opcodes.is_empty());
+}
+
+#[test]
+fn vex_avx2_extend_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0xC4, 0xE2, 0x74, 0x20, 0x06, 0xF4],
+            "VPMOVSXBW pp=none",
+        ),
+        (vec![0xC4, 0xE2, 0x7A, 0x30, 0x06, 0xF4], "VPMOVZXBW pp=F3"),
+        (vec![0xC4, 0xE2, 0x7B, 0x25, 0x06, 0xF4], "VPMOVSXDQ pp=F2"),
+        (vec![0xC4, 0xE2, 0x75, 0x20, 0x06, 0xF4], "VPMOVSXBW vvvv=1"),
+        (
+            vec![0xC4, 0xE2, 0x71, 0x33, 0x06, 0xF4],
+            "VPMOVZXWD vvvv=1 L=0",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

@@ -2497,7 +2497,8 @@ impl Cpu {
     /// VBROADCASTSS/SD/F128（18/19/1A）、AVX2 VPERMD（36）、
     /// VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、VPBROADCASTB/W（78/79）、
     /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）、
-    /// AVX2 掩码加载/存储 VPMASKMOVD/Q（8C）、VMASKMOVPS/PD load/store（2C/2D/2E/2F）、
+    /// AVX2 窄到宽符号/零扩展搬移 VPMOVSX/VPMOVZX（20..25/30..35）、
+    /// 掩码加载/存储 VPMASKMOVD/Q（8C）、VMASKMOVPS/PD load/store（2C/2D/2E/2F）、
     /// AVX2 gather VPGATHER*/VGATHER*（90/92）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
@@ -2509,6 +2510,9 @@ impl Cpu {
         start: u64,
     ) -> Exec {
         match (vex.pp, op) {
+            (1, 0x20..=0x25 | 0x30..=0x35) => {
+                self.exec_vex_avx2_extend(vex, op, c, rex, mem, start)
+            }
             (1, 0x00) if vex.l => self.exec_vex_pshufb_256(c, rex, mem, start),
             (1, 0x00) => self.exec_vex_pshufb(c, rex, mem, start),
             (1, 0x0c | 0x0d | 0x0e | 0x0f | 0x18 | 0x19 | 0x1a) => {
@@ -3123,6 +3127,97 @@ impl Cpu {
         self.ymm_hi[dst] = out_hi;
         self.xmm[vv] = 0;
         self.ymm_hi[vv] = 0;
+        Exec::Normal
+    }
+
+    /// 0.69.0：AVX2 窄到宽符号/零扩展搬移 VPMOVSX/VPMOVZX（0F38 20..25 / 30..35）。
+    ///
+    /// 真机黑盒标定（AMD EPYC 9K65，GNU as 精确编码，见 ADR 0069 / FVECT14）：
+    /// - VEX.128/256，map=2、pp=66、W 忽略、VEX.vvvv 必须为 0；无 imm8；
+    ///   ModRM.reg=目的向量，ModRM.rm=源（mod=3 寄存器 xmm，或内存 m{src_bytes}）。
+    /// - 输入 lane 宽 in_bits∈{8,16,32}，输出 lane 宽 = 目的宽度 / lane 数；
+    ///   源字节数由 opcode 与 L 决定（L=1 恰为 L=0 的两倍）。
+    /// - VPMOVSX 按符号扩展，VPMOVZX 零扩展；L=0 写 XMM 并清零 YMM 高半；
+    ///   源向量与内存源均不被修改，不写 EFLAGS。
+    /// - pp≠66 或 vvvv≠0 在宿主真机 #UD → 显式 Fault + `unsupported_opcodes`。
+    fn exec_vex_avx2_extend(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} 窄到宽扩展搬移形态未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 || self.vex_vvvv != 0 {
+            return reject(self);
+        }
+        // (in_bits, src_bytes_L0, src_bytes_L1)
+        let (in_bits, sb0, sb1) = match op {
+            0x20 | 0x30 => (8u32, 8usize, 16usize),
+            0x21 | 0x31 => (8, 4, 8),
+            0x22 | 0x32 => (8, 2, 4),
+            0x23 | 0x33 => (16, 8, 16),
+            0x24 | 0x34 => (16, 4, 8),
+            0x25 | 0x35 => (32, 8, 16),
+            _ => return reject(self),
+        };
+        let signed = op < 0x30;
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 扩展搬移 ModRM 截断".into()),
+        };
+        let src_bytes = if vex.l { sb1 } else { sb0 };
+        let dst_bits = if vex.l { 256u32 } else { 128u32 };
+        let lanes = (src_bytes * 8 / in_bits as usize) as u32;
+        let out_bits = dst_bits / lanes;
+        let mut raw = [0u8; 16];
+        match rm {
+            Operand::Reg(i) => {
+                let v = self.xmm[i as usize].to_le_bytes();
+                raw[..src_bytes].copy_from_slice(&v[..src_bytes]);
+            }
+            _ => match self.op_addr(&rm, start.wrapping_add(c.p as u64)) {
+                Some(addr) => {
+                    if let Err(e) = mem.read(addr, &mut raw[..src_bytes]) {
+                        return Exec::Fault(format!("VEX AVX2 扩展搬移内存读取失败: {e}"));
+                    }
+                }
+                None => return reject(self),
+            },
+        }
+        let in_mask = (1u128 << in_bits) - 1;
+        let out_mask = (1u128 << out_bits) - 1;
+        let mut out_lo = 0u128;
+        let mut out_hi = 0u128;
+        for i in 0..lanes as usize {
+            let off = i * (in_bits as usize / 8);
+            let mut word = 0u128;
+            for b in 0..(in_bits as usize / 8) {
+                word |= (raw[off + b] as u128) << (8 * b);
+            }
+            if signed && word & (1u128 << (in_bits - 1)) != 0 {
+                word |= !in_mask;
+            }
+            let word = word & out_mask;
+            let shift = out_bits as usize * i;
+            if shift < 128 {
+                out_lo |= word << shift;
+            } else {
+                out_hi |= word << (shift - 128);
+            }
+        }
+        self.xmm[reg as usize] = out_lo;
+        self.ymm_hi[reg as usize] = out_hi;
         Exec::Normal
     }
 

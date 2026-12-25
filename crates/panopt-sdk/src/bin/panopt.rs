@@ -87,7 +87,7 @@ fn usage() {
          \x20                                      # ABI 缺口 Top-N JSON：unknown / observed 分开统计\n\
          \x20 panopt cpu-diff [--inject] [--verbose] [--max-steps N]\n\
          \x20                                      # CPU 后端差分骨架；--inject 故意制造偏差验证门禁\n\
-         \x20 panopt cpu-diff --emit-cases          # 导出 125 个 case 定义给外部后端\n\
+         \x20 panopt cpu-diff --emit-cases          # 导出 126 个 case 定义给外部后端\n\
          \x20 panopt cpu-diff --emit-foreign        # 导出内置解释器的 PFBT v1 参考轨迹\n\
          \x20 panopt cpu-diff --foreign <file> [--strict]  # 导入外部后端轨迹并对照（默认语义档）\n\
          \x20 panopt cpu-diff --foreign <file> --classify  # 严格档差异归档为人工结论（有 NeedsReview 退出 1）\n\
@@ -2313,8 +2313,8 @@ mod tests {
         // 0.61.0：case 扩到 118（+ avx_vex128_fp/int/convert 覆盖 AVX VEX.128 子集）。
         // 0.62.0：case 扩到 119（+ avx_vex256_fp 覆盖 AVX VEX.256 YMM 高半读写）。
         // 0.63.0：case 扩到 120（+ fma3_ymm_packed 覆盖 FMA3 的 YMM 形态 VEX.256）。
-        // 0.68.0：case 扩到 125（+ avx2_maskmov 覆盖 AVX2 256 位掩码加载/存储）。
-        assert_eq!(pfbt.matches("\nCASE ").count(), 125);
+        // 0.69.0：case 扩到 126（+ avx2_extend 覆盖 AVX2 窄到宽符号/零扩展搬移）。
+        assert_eq!(pfbt.matches("\nCASE ").count(), 126);
 
         let clean = cpu_diff_foreign_json(&pfbt, false, false, 256).expect("PFBT 往返必须可导入");
         assert!(clean.contains("\"diffs\":0,\"equal\":true,\"reports\":"));

@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.68.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.69.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,29 @@
 
 
 
+
+## [0.69.0] · 2026-12-25 · AVX2 窄到宽符号/零扩展搬移 + FVECT14 期望值表
+
+### 1. 指令（12 opcode × L=0/1 = 24 个合法形态，ADR 0069）
+
+- `exec_vex_0f38` 扩展 `(1, 0x20..=0x25 | 0x30..=0x35)` 进入 `exec_vex_avx2_extend`，复用 `self.modrm` + `self.op_addr` 解码源操作数（disp8/disp32/RIP 相对内存源与 XMM 寄存器源）；`pp≠66` 与 `VEX.vvvv≠0` 显式 Fault + `unsupported_opcodes` 留痕。
+- `VPMOVSXBW/BD/BQ/WD/WQ/DQ`（`0F38 20..25`）与 `VPMOVZXBW/BD/BQ/WD/WQ/DQ`（`0F38 30..35`）；VEX.W 忽略（W=0/1 语义等价）；`VEX.L` 决定目的 128/256 位与源字节数，符号扩展按 `in_bits` 符号位、零扩展高位清零；L=0 写 XMM 并清 YMM 高半；源向量与内存源不修改；不写 EFLAGS。
+- 真机精确编码标定纠正三处误区：`0x2A/0x2B/0x38/0x39` 在 VEX map=2/pp=66 下分别是 `VMOVNTDQA`/`VPACKUSDW`/`VPMINSB`/`VPMINSd`，不是本族；`VPMOVSXBW` L=0 源宽为 8 字节（非 4 字节）；`VEX.W=1` 合法且语义不变。
+
+### 2. FVECT14 期望值表（`PANOPT-FVECT14`）
+
+- `differential/float_vectors_avx2_extend.py` → `float_vectors_avx2_extend.json`：**576 行**（24 形态 × 24 行，12 寄存器源 + 12 内存源），digest `0xfa9e45823f84c05f`，行格式 `op|l|kind|reg|src|mem|expect|flags`（`src`/`mem`/`expect` 为 256 位小端整数 hex，`flags` 恒 `-`）。
+- 独立 Python 逐 lane 语义模型生成；`--verify` 通过；`--host-probe` 真机逐行核对 **576/576 bad 0**（`PROT_NONE` 守卫页紧邻 64 字节数据区，断言源向量与内存源不变、EFLAGS 不变、L=0 YMM 高半清零）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx2_extend.rs` 4 条（576 行逐行驱动 + 非法形态 Fault + 报表 + 边界 disp/目的别名）；`opcode_coverage.rs` +2 条（220→**222**）；全量 debug / release 各 796→**804**。
+- 差分 case 125→**126**（`avx2_extend` + `AVX2_EXTEND_DATA` 2048 字节、1142 字节代码、48 个输出块覆盖 12 opcode × L=0/1 × 寄存器/内存源，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 79→**81**）；`cpu-diff --verbose` `cases:126 steps:1618 diffs:0 equal:true`；`--inject` `cases:126 diffs:1077 equal:false`。
+- Unicorn 2.1.4 不支持 AVX2 窄到宽扩展搬移 → 桥白名单 15→**16**（`skipped 16 unicorn-unsupported`），可运行 case 仍 110，`--foreign` 110/110 语义档相等、严格档 3990 全 KnownNoise；CI Gate 3h 同步更新。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.68.0→**0.69.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.68.0] · 2026-12-25 · AVX2 256 位掩码加载/存储 + FVECT13 期望值表
 

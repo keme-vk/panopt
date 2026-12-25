@@ -102,6 +102,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.68.0：AVX2 256 位掩码加载/存储 → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT13（288 行）+ 真机精确编码复核。
         "avx2_maskmov",
+        # 0.69.0：AVX2 窄到宽符号/零扩展搬移 → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT14（576 行）+ 真机精确编码复核。
+        "avx2_extend",
     }
 )
 REGS = [
