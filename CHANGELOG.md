@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.66.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.67.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,29 @@
 
 
 
+
+## [0.67.0] · 2026-12-25 · AVX2 256 位 gather + FVECT12 期望值表
+
+### 1. 指令（8 个 VSIB 变体 × L=0/1，ADR 0067）
+
+- `exec_vex_0f38` 扩展 `(1, 0x90 | 0x92)` 进入 `exec_vex_avx2_gather`，新增专用 VSIB 解码（ModRM + SIB + disp8/disp32，scale=4/8）；非法形态显式 Fault + `unsupported_opcodes` 留痕。
+- `VPGATHERDD/QD/DQ/QQ`（0F38 90 W=0/1 scale=4/8）与 `VGATHERDPS/QPS/DPD/QDPD`（0F38 92 W=0/1 scale=4/8）；W 决定 32/64 位数据 lane 与 mask 位（bit31/bit63），L=0 写 XMM 并清 YMM 高半，不写 EFLAGS。
+- 真机黑盒标定：`ModRM.reg`=dst/mask-dest、`VEX.vvvv`=mask 源、VSIB.index=索引向量；索引 lane 恒 32 位零扩展（第 i 个数据 lane 取第 i 个 32 位索引 lane），地址=`base+disp+scale*index`；仅 mask 符号位为 1 的 lane 读内存，禁用 lane 保留 dst 且抑制越界索引；gather 后 mask 向量清零（含 dst 与 mask 同寄存器情形）；`0x91/0x93` 真机 #UD → fail-closed。
+
+### 2. FVECT12 期望值表（`PANOPT-FVECT12`）
+
+- `differential/float_vectors_avx2_gather.py` → `float_vectors_avx2_gather.json`：**384 行**（16 个 op×L 变体 × 24 行，定向覆盖全启用/全禁用/交替 mask/仅最高 lane 与禁用 lane 越界索引），digest `0xe03c6c5ca49e7113`，行格式 `op|dst|idx|mask|mem|expect|expect_mask|flags`（`mem` 为 64 字节内存源小端整数 hex，`expect_mask` 恒全 0，`flags` 恒 `-`）。
+- 独立 Python 逐 lane 语义模型生成；`--verify` 通过；`--host-probe` 真机逐行核对 **384/384 bad 0**（同时断言索引向量不变、mask 向量清零、EFLAGS 不变）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx2_gather.rs` 4 条（384 行逐行驱动 + 10 种非法形态 Fault + 报表 + 越界/disp8/mask 别名边界）；`opcode_coverage.rs` +2 条（216→**218**）；全量 debug / release 各 780→**788**。
+- 差分 case 123→**124**（`avx2_gather` + `AVX2_GATHER_DATA` 800 字节，16 个输出块覆盖 8 个形态族 × L=0/1 含交替 mask，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 75→**77**）；`cpu-diff --verbose` `cases:124 steps:1300 diffs:0 equal:true`；`--inject` `equal:false`（diffs=761）。
+- Unicorn 2.1.4 不支持 VSIB gather → 桥白名单 13→**14**（`skipped 14 unicorn-unsupported`），可运行 case 仍 110，`--foreign` 110/110 语义档相等、严格档 3990 全 KnownNoise；CI Gate 3h 同步更新。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock` 0.66.0→**0.67.0**；`release/PANOPT-REL1.json` 重生成（仅 version/generator 变化，`golden_digest=0x34c07b816b4d3943` 12 条 golden 零漂移）；`panopt release --verify` → `ok:true`。
 
 ## [0.66.0] · 2026-12-25 · AVX2 256 位变量移位 + FVECT11 期望值表
 

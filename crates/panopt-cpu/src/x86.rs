@@ -2492,11 +2492,12 @@ impl Cpu {
         }
     }
 
-    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0 / 0.66.0：VEX 0F38 map：VPSHUFB（00）、
+    /// 0.61.0 / 0.62.0 / 0.64.0 / 0.65.0 / 0.66.0 / 0.67.0：VEX 0F38 map：VPSHUFB（00）、
     /// VPERMILPS/PD 寄存器形式（0C/0D）、VTESTPS/PD（0E/0F）、
     /// VBROADCASTSS/SD/F128（18/19/1A）、AVX2 VPERMD（36）、
     /// VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、VPBROADCASTB/W（78/79）、
-    /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）；其余未实现。
+    /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）、
+    /// AVX2 gather VPGATHER*/VGATHER*（90/92）；其余未实现。
     fn exec_vex_0f38(
         &mut self,
         vex: VexPrefix,
@@ -2516,6 +2517,7 @@ impl Cpu {
                 self.exec_vex_avx2_perm(vex, 2, op, c, rex, mem, start)
             }
             (1, 0x45..=0x47) => self.exec_vex_avx2_varshift(vex, op, c, rex, mem, start),
+            (1, 0x90 | 0x92) => self.exec_vex_avx2_gather(vex, op, c, rex, mem),
             _ => {
                 self.unsupported_opcodes.insert(0x0f00 | op as u16);
                 Exec::Fault(format!("VEX 0F38 pp={} op={op:02X} 未实现", vex.pp_name()))
@@ -2996,6 +2998,127 @@ impl Cpu {
         } else {
             0
         };
+        Exec::Normal
+    }
+
+    /// 0.67.0 / WP3.7：AVX2 256 位 gather（VEX.256/128，map=2，pp=66，op=0x90/0x92）。
+    ///
+    /// 真机黑盒标定（AMD EPYC 9K65，GNU as 精确编码 + mmap 执行器，ADR 0067 / FVECT12）：
+    /// - ModRM.reg = dst/mask-dest，VEX.vvvv = mask 源，VSIB.index = 索引向量，base = GPR；
+    /// - op=0x90（VPGATHERDD/QD/DQ/QQ）与 op=0x92（VGATHERDPS/QPS/DPD/QDPD）纯搬移等价；
+    /// - W=0 → 32 位数据 lane（mask 位 bit31），W=1 → 64 位数据 lane（mask 位 bit63）；
+    /// - 索引 lane 恒 32 位零扩展，第 i 个数据 lane 用第 i 个 32 位索引 lane；
+    ///   地址 = base + disp + scale * index_lane（SIB.scale=4/8 仅决定地址缩放）；
+    /// - 仅 mask 符号位为 1 的 lane 读内存，禁用 lane 保留 dst 原值且越界索引不触发故障；
+    /// - 执行后 VEX.vvvv 指定的 mask 向量清零；L=0 写 XMM 并清 YMM 高半；不写 EFLAGS；
+    /// - op=0x91/0x93、非 VSIB 形态、scale∉{4,8} 真机 #UD → 显式 Fault + `unsupported_opcodes`。
+    fn exec_vex_avx2_gather(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} gather 形态未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 || !matches!(op, 0x90 | 0x92) {
+            return reject(self);
+        }
+        let modrm = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 gather ModRM 截断".into()),
+        };
+        let mod_ = modrm >> 6;
+        let reg = ((modrm >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+        let rm = modrm & 7;
+        if mod_ == 3 || rm != 4 {
+            return reject(self);
+        }
+        let sib = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 gather SIB 截断".into()),
+        };
+        let scale = 1u64 << (sib >> 6);
+        if scale != 4 && scale != 8 {
+            return reject(self);
+        }
+        let idx = (((sib >> 3) & 7) | if rex & 2 != 0 { 8 } else { 0 }) as usize;
+        let bnum = (sib & 7) | if rex & 1 != 0 { 8 } else { 0 };
+        let has_base = !((sib & 7) == 5 && mod_ == 0);
+        let base = if has_base {
+            self.regs[bnum as usize]
+        } else {
+            0
+        };
+        let disp: i64 = match mod_ {
+            1 => match c.i8() {
+                Some(v) => v as i64,
+                None => return Exec::Fault("VEX AVX2 gather disp8 截断".into()),
+            },
+            2 => match c.i32() {
+                Some(v) => v as i64,
+                None => return Exec::Fault("VEX AVX2 gather disp32 截断".into()),
+            },
+            _ => 0,
+        };
+        let base_addr = base.wrapping_add(disp as u64);
+        let dst = reg as usize;
+        let vv = self.vex_vvvv as usize;
+        let data_bits = if vex.w { 64 } else { 32 };
+        let lane_bytes = data_bits / 8;
+        let idx_lo = self.xmm[idx];
+        let idx_hi = if vex.l { self.ymm_hi[idx] } else { 0 };
+        let mask_lo = self.xmm[vv];
+        let mask_hi = if vex.l { self.ymm_hi[vv] } else { 0 };
+        let mut out_lo = self.xmm[dst];
+        let mut out_hi = if vex.l { self.ymm_hi[dst] } else { 0 };
+        let lanes = (if vex.l { 256 } else { 128 }) / data_bits;
+        for i in 0..lanes {
+            let bit = data_bits * i + (data_bits - 1);
+            let enabled = if bit < 128 {
+                (mask_lo >> bit) & 1
+            } else {
+                (mask_hi >> (bit - 128)) & 1
+            };
+            if enabled == 0 {
+                continue;
+            }
+            // 索引 lane 恒 32 位零扩展且连续编号：第 i 个数据 lane 取第 i 个 32 位索引 lane，
+            // 与数据 lane 宽度（32/64）无关，故必须按 32*i 定位而非 data_bits*i。
+            let ib = 32 * i;
+            let ix = if ib + 32 <= 128 {
+                ((idx_lo >> ib) & 0xFFFF_FFFF) as u64
+            } else {
+                ((idx_hi >> (ib - 128)) & 0xFFFF_FFFF) as u64
+            };
+            let addr = base_addr.wrapping_add(scale.wrapping_mul(ix));
+            let mut buf = [0u8; 8];
+            if let Err(e) = mem.read(addr, &mut buf[..lane_bytes]) {
+                return Exec::Fault(format!("VEX AVX2 gather 内存读取失败: {e}"));
+            }
+            let word = u64::from_le_bytes(buf) as u128;
+            let shift = data_bits * i;
+            if shift + data_bits <= 128 {
+                let lane_mask = ((1u128 << data_bits) - 1) << shift;
+                out_lo = (out_lo & !lane_mask) | ((word << shift) & lane_mask);
+            } else {
+                let sh = shift - 128;
+                let lane_mask = ((1u128 << data_bits) - 1) << sh;
+                out_hi = (out_hi & !lane_mask) | ((word << sh) & lane_mask);
+            }
+        }
+        self.xmm[dst] = out_lo;
+        self.ymm_hi[dst] = out_hi;
+        self.xmm[vv] = 0;
+        self.ymm_hi[vv] = 0;
         Exec::Normal
     }
 

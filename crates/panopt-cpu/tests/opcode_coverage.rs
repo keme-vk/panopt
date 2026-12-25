@@ -6124,3 +6124,132 @@ fn vex_avx2_varshift_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_gather_semantic_anchors() {
+    // 0.67.0：AVX2 gather 语义锚点（完整 384 行见 FVECT12 / ADR 0067）。
+    let dword = |v: [u32; 4]| -> u128 {
+        (v[0] as u128) | ((v[1] as u128) << 32) | ((v[2] as u128) << 64) | ((v[3] as u128) << 96)
+    };
+    let fill = |m: &mut GuestMemory| {
+        let data: Vec<u8> = (0..16u32)
+            .flat_map(|k| (0x1000u32 + 4 * k).to_le_bytes())
+            .collect();
+        m.write(0x9000, &data).unwrap();
+    };
+
+    // 1) vpgatherdd ymm1, [rsi+ymm2*4], ymm3（c4 e2 65 90 0c 96）：8 个 32 位 lane。
+    let (c, m, s) = run_with(&[0xC4, 0xE2, 0x65, 0x90, 0x0C, 0x96, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.regs[RSI] = 0x9000;
+        c_.xmm[2] = dword([0, 1, 2, 3]);
+        c_.ymm_hi[2] = dword([4, 5, 6, 7]);
+        c_.xmm[3] = dword([0x8000_0000; 4]);
+        c_.ymm_hi[3] = dword([0x8000_0000; 4]);
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPGATHERDD ymm");
+    assert_eq!(c.xmm[1], dword([0x1000, 0x1004, 0x1008, 0x100C]));
+    assert_eq!(c.ymm_hi[1], dword([0x1010, 0x1014, 0x1018, 0x101C]));
+    assert_eq!(c.xmm[3], 0);
+    assert_eq!(c.ymm_hi[3], 0);
+    assert_eq!(c.xmm[2], dword([0, 1, 2, 3]));
+    assert_eq!(c.flags, 0x202);
+    assert!(c.unsupported_opcodes.is_empty());
+    assert_eq!(m.read_u32(0x9000).unwrap(), 0x1000);
+
+    // 2) vpgatherdq ymm1, QWORD [rsi+xmm2*4], ymm3（c4 e2 e5 90 0c 96）：
+    //    W=1 时 4 个 64 位数据 lane 仍取第 0..3 个 32 位索引 lane（均在 xmm2 内）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xE5, 0x90, 0x0C, 0x96, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.regs[RSI] = 0x9000;
+        c_.xmm[2] = dword([1, 2, 3, 4]);
+        c_.ymm_hi[2] = u128::MAX; // 高 4 个 32 位 lane 不使用
+        c_.xmm[3] = u128::MAX;
+        c_.ymm_hi[3] = u128::MAX;
+    });
+    halted(&s, "VPGATHERDQ ymm");
+    assert_eq!(
+        c.xmm[1],
+        ((0x1008u128) << 32) | 0x1004 | (((0x100Cu128) << 32) | 0x1008) << 64
+    );
+    assert_eq!(
+        c.ymm_hi[1],
+        ((0x1010u128) << 32) | 0x100C | (((0x1014u128) << 32) | 0x1010) << 64
+    );
+    assert_eq!(c.ymm_hi[2], u128::MAX);
+
+    // 3) vgatherdps xmm1, [rsi+xmm2*4], xmm3（c4 e2 61 92 0c 96）：
+    //    仅 lane0/lane2 启用，禁用 lane 放越界索引且不触发故障，dst 保留、L=0 清高半。
+    let dirty = 0xDEAD_BEEF_5A5A_5A5A_5A5A_5A5A_5A5A_5A5A;
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x61, 0x92, 0x0C, 0x96, 0xF4], |c_, m_| {
+        fill(m_);
+        c_.regs[RSI] = 0x9000;
+        c_.xmm[0] = dirty;
+        c_.ymm_hi[0] = dirty;
+        c_.xmm[1] = dirty;
+        c_.ymm_hi[1] = dirty;
+        c_.xmm[2] = dword([0, 0xFFFF_FFFF, 2, 0xFFFF_FFFF]);
+        c_.xmm[3] = dword([0x8000_0000, 0, 0x8000_0000, 0]);
+        c_.flags = 0x202;
+    });
+    halted(&s, "VGATHERDPS xmm");
+    assert_eq!(c.xmm[1], dword([0x1000, 0x5A5A_5A5A, 0x1008, 0xDEAD_BEEF]));
+    assert_eq!(c.ymm_hi[1], 0);
+    assert_eq!(c.xmm[3], 0);
+    assert_eq!(c.ymm_hi[3], 0);
+    assert_eq!(c.flags, 0x202);
+}
+
+#[test]
+fn vex_avx2_gather_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0xC4, 0xE2, 0x61, 0x91, 0x0C, 0x96, 0xF4],
+            "VPGATHERQD op=0x91",
+        ),
+        (
+            vec![0xC4, 0xE2, 0xE1, 0x91, 0x0C, 0xD6, 0xF4],
+            "VPGATHERQQ op=0x91",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x61, 0x93, 0x0C, 0x96, 0xF4],
+            "VGATHERQPS op=0x93",
+        ),
+        (
+            vec![0xC4, 0xE2, 0xE5, 0x93, 0x0C, 0xD6, 0xF4],
+            "VGATHERQPD op=0x93",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x64, 0x90, 0x0C, 0x96, 0xF4],
+            "VPGATHERDD pp=none",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x66, 0x92, 0x0C, 0x96, 0xF4],
+            "VGATHERDPS pp=F3",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x65, 0x90, 0xCC, 0xF4],
+            "VPGATHERDD 非 VSIB (mod=3)",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x65, 0x90, 0x06, 0xF4],
+            "VPGATHERDD 非 VSIB (rm!=4)",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x65, 0x90, 0x0C, 0x06, 0xF4],
+            "VPGATHERDD scale=1",
+        ),
+        (
+            vec![0xC4, 0xE2, 0x65, 0x90, 0x0C, 0x46, 0xF4],
+            "VPGATHERDD scale=2",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

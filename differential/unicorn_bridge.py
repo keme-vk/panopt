@@ -96,6 +96,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.66.0：AVX2 256 位变量移位 → Unicorn 2.1.4 同样执行 2 步即停；
         # 正确性由 PANOPT-FVECT11（480 行）+ 真机精确编码复核。
         "avx2_varshift",
+        # 0.67.0：AVX2 256 位 gather → Unicorn 2.1.4 不支持 VSIB gather；
+        # 正确性由 PANOPT-FVECT12（384 行）+ 真机精确编码复核。
+        "avx2_gather",
     }
 )
 REGS = [
