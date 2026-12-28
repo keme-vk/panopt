@@ -114,6 +114,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.72.0：EVEX/AVX-512 128/256 位打包浮点算术 → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT17（576 行）+ 真机精确编码复核。
         "avx512_fp_arith",
+        # 0.73.0：EVEX 标量 SS/SD + 内存源广播 {1toN} → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT18（864 行）+ 真机精确编码复核。
+        "avx512_fp_scalar_bcast",
     }
 )
 REGS = [

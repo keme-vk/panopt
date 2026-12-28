@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.72.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.73.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,30 @@
 
 
 
+
+## [0.73.0] · 2026-12-28 · EVEX 标量 SS/SD + 内存源广播 {1toN} + FVECT18 期望值表
+
+### 1. 指令（12 标量 + 24 广播 = 36 个形态，ADR 0073）
+
+- `crates/panopt-cpu/src/x86.rs`：`exec_evex` 解码 `(pp,w)` 四路 PS/PD/SS/SD 并收口标量 `b=1`（#UD）与标量 `L=1`（合法超子集）；新增 `read_evex_narrow` 读取 4/8 字节窄源、`exec_evex_fp_arith` 统一 scalar / broadcast / packed 三条路径（替代 0.72.0 的 `exec_evex_packed_fp_arith`）。
+- 标量 `SS`/`SD`（`pp=2,W=0 → p1=0x76`；`pp=3,W=1 → p1=0xF7`；`P2=0x08`，L=0）：6 opcode × 2 精度 = 12 形态，寄存器源 `0xC2` 或 `[rsi]` 内存源 `0x06`；仅写低 32/64 位，`XMM[127:bits]` 取自 `EVEX.vvvv` 第一源原样，YMM 高半清零。
+- 内存源广播 `{1to4}`/`{1to2}`（PS `pp=0,W=0 → p1=0x74`；PD `pp=1,W=1 → p1=0xF5`；`P2=(L'L<<5)|0x18`）：6 opcode × 2 精度 × L=0/1 = 24 形态，从 `[rsi]` 读 4/8 字节广播至全部 lane；`L=0` 写 XMM 并清 YMM 高半；`b=1` 且 `mod=3` 寄存器源时真机忽略 b 位，按普通寄存器源打包执行。
+- 真机黑盒标定（AMD EPYC 9K65，AVX-512F/VL/BW/DQ/CD 等）：148 项 #UD/合法扫描 + 96 项标量语义 + 96 项广播语义 = **340 项 bad=0**；`pp/W` 错配、`P1 bit2=0`、`L'L=11`、`z=1 且 aaa=0`、`map≠0F`、标量 `b=1`（寄存器或内存源）为真机 #UD → 显式 Fault + `unsupported_opcodes` 留痕；`P0≠0xF1`、`L'L=10`（ZMM）、`aaa≠0`、`z=1 且 aaa=1`、`V'=0`、标量 `L=1` 为真机合法但超子集 → 同样 fail-closed Fault + 报表留痕，不宣称 #UD；源向量与内存源不变、不写 EFLAGS。
+
+### 2. FVECT18 期望值表（`PANOPT-FVECT18`）
+
+- `differential/float_vectors_avx512_fp_scalar_bcast.py` → `float_vectors_avx512_fp_scalar_bcast.json`：**864 行**（36 形态 × 24 行），digest `0x680a686de5675a26`，行格式 `op|l|kind|dst|reg|src|mem|expect|flags`（较 FVECT17 新增 `dst` 固定目的初值以核验标量高位来自 `vvvv`）；纯标准库离线工具。
+- 独立 Python 精确有理数（`Fraction`）IEEE-754 RNE 模型：`--verify bad=0`；`--host-probe` 真机独立 `.s` 精确编码 runner 逐行核对 **864/864 bad 0**（`PROT_NONE` 守卫页紧邻 64 字节数据区，断言源向量、内存源与 EFLAGS 不变、L=0 YMM 高半清零）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_fp_scalar_bcast.rs` 4 条（864 行逐行驱动、18 组非法/越界形态 Fault + 报表、边界 disp8 广播/标量高位/dest 别名/b=1 寄存器源）；`opcode_coverage.rs` +2 条（228→**230**），既有 0.72.0 负例从「广播/标量未实现」更新为「标量 b=1 #UD / pp=2 W=1 #UD」；全量 debug / release 各 828→**836**。
+- 差分 case 129→**130**（`avx512_fp_scalar_bcast` + 复用 `AVX2_INTMUL_DATA` 2048 字节、1406 字节代码、48 个输出块覆盖 12 标量 × 寄存器/内存源 + 24 广播，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 87→**89**）；`cpu-diff --verbose` `cases:130 steps:2523 diffs:0 equal:true`；`--inject` `cases:130 diffs:1978 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 19→**20**（`skipped 20 unicorn-unsupported`），可运行 case 仍 110，`--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h 同步更新（FVECT10..FVECT18、ADR 0057..0073），Gate 5e 增加 FVECT18 契约校验。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.72.0→**0.73.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.72.0] · 2026-12-28 · EVEX 前缀解析 + AVX-512 128/256 位打包浮点算术 + FVECT17 期望值表
 

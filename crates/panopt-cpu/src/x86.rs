@@ -2135,18 +2135,22 @@ impl Cpu {
         ))
     }
 
-    /// 0.72.0 / WP3.7：EVEX 前缀 + AVX-512 128/256 位打包浮点算术最小子集。
+    /// 0.72.0 / 0.73.0 / WP3.7：EVEX 前缀 + AVX-512 128/256 位浮点算术子集。
     ///
-    /// 真机标定（AMD EPYC 9K65，详见 ADR 0072）：
-    /// - 接受的 12 个形态（map=0F，P0=0xF1，P1 bit2=1，V'=1，z=0，b=0，aaa=0，
-    ///   L'L=00/01）：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
-    ///   `pp=1,W=1`（PD，64 位 lane）；
-    /// - 真机 #UD：`pp/W` 错配、`P1 bit2=0`、`L'L=11`、`z=1 且 aaa=0`、`map≠0F`；
+    /// 真机标定（AMD EPYC 9K65，详见 ADR 0072 / 0073）：
+    /// - 0.72.0 打包：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
+    ///   `pp=1,W=1`（PD，64 位 lane）× `L'L=00/01`；无广播、无写掩码；
+    /// - 0.73.0 标量：`pp=2,W=0`（SS，32 位）/`pp=3,W=1`（SD，64 位），仅 `L'L=00`、
+    ///   仅寄存器或 m32/m64 内存源；仅写低 32/64 位，XMM[127:bits] 取自第一源，
+    ///   YMM 高半清零；
+    /// - 0.73.0 广播：`b=1` 且内存源，从 `[rsi]` 读 4/8 字节并广播至全部 lane；
+    ///   `b=1` 且 `mod=3` 时真机忽略 b 位，按普通寄存器源打包执行；
+    /// - 真机 #UD：`pp/W` 错配（含标量 pp=2/3 且 b=1）、`P1 bit2=0`、`L'L=11`、
+    ///   `z=1 且 aaa=0`、`map≠0F`、EVEX 前叠加 REX/66/F2/F3；
     /// - 真机合法但超出本子集（同样显式 Fault + `unsupported_opcodes` 留痕，不宣称
     ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`L'L=10`（512 位 ZMM）、`aaa≠0`（写掩码）、
-    ///   `b=1`（广播）、`V'=0`、`pp=2/3`（标量 SS/SD）；
-    /// - 语义复用 `fp_lane` / `fp_minmax_lane`；`L=0` 清目的 YMM 高半，双源不改写，
-    ///   不写 EFLAGS。
+    ///   `V'=0`、`pp=2/3` 且 `L'L=01`（256 位标量）；
+    /// - 语义复用 `fp_lane` / `fp_minmax_lane`；双源不改写，不写 EFLAGS。
     fn exec_evex(&mut self, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
         let (evex, op2) = match Self::parse_evex(c) {
             Ok(v) => v,
@@ -2177,11 +2181,11 @@ impl Cpu {
         if evex.ll == 2 {
             return reject(self, "EVEX L'L=10（512 位 ZMM）未实现".into());
         }
-        if evex.aaa != 0 || evex.z || evex.bcast || !evex.vp {
+        if evex.aaa != 0 || evex.z || !evex.vp {
             return reject(
                 self,
                 format!(
-                    "EVEX 写掩码/归零/广播/V' 未实现（aaa={} z={} b={} V'={}）",
+                    "EVEX 写掩码/归零/V' 未实现（aaa={} z={} b={} V'={}）",
                     evex.aaa, evex.z as u8, evex.bcast as u8, evex.vp as u8
                 ),
             );
@@ -2195,25 +2199,60 @@ impl Cpu {
             0x5f => (0, true),
             _ => return reject(self, format!("EVEX 0F {op2:02X} 未实现")),
         };
-        let bits = if evex.pp == 0 && !evex.w {
-            32u8
-        } else if evex.pp == 1 && evex.w {
-            64u8
-        } else {
-            return reject(
-                self,
-                format!(
-                    "EVEX 0F {op2:02X} pp={} W={} 非 PS/PD 组合（#UD 或标量未实现）",
-                    evex.pp, evex.w as u8
-                ),
-            );
+        let (bits, scalar) = match (evex.pp, evex.w) {
+            (0, false) => (32u8, false),
+            (1, true) => (64u8, false),
+            (2, false) => (32u8, true),
+            (3, true) => (64u8, true),
+            _ => {
+                return reject(
+                    self,
+                    format!(
+                        "EVEX 0F {op2:02X} pp={} W={} 非 PS/PD/SS/SD 组合（#UD）",
+                        evex.pp, evex.w as u8
+                    ),
+                )
+            }
         };
-        self.exec_evex_packed_fp_arith(evex, op2, c, mem, start, bits, kind, is_max)
+        if scalar {
+            if evex.bcast {
+                return reject(self, "EVEX 标量 pp=2/3 与 b=1 非法（#UD）".into());
+            }
+            if evex.ll != 0 {
+                return reject(self, "EVEX 标量 L'L=01（256 位）超出本子集".into());
+            }
+        }
+        self.exec_evex_fp_arith(evex, op2, c, mem, start, bits, kind, is_max, scalar)
     }
 
-    /// 0.72.0：EVEX.128/256 打包浮点算术核心（ADD/SUB/MUL/DIV/MIN/MAX × PS/PD）。
+    /// 0.72.0 / 0.73.0：读取 EVEX 标量/广播源（4 或 8 字节，不越界多读）。
+    fn read_evex_narrow(
+        &self,
+        mem: &GuestMemory,
+        op: &Operand,
+        rip_next: u64,
+        nbytes: usize,
+    ) -> Result<u64, String> {
+        let mut buf = [0u8; 8];
+        match op {
+            Operand::Reg(i) => Ok(self.xmm[*i as usize] as u64),
+            Operand::Mem(a) => {
+                mem.read(*a, &mut buf[..nbytes])
+                    .map_err(|e| format!("EVEX 窄源内存读取失败: {e}"))?;
+                Ok(u64::from_le_bytes(buf))
+            }
+            Operand::RipRel(d) => {
+                let addr = rip_next.wrapping_add(*d as u64);
+                mem.read(addr, &mut buf[..nbytes])
+                    .map_err(|e| format!("EVEX 窄源 rip 相对读取失败: {e}"))?;
+                Ok(u64::from_le_bytes(buf))
+            }
+        }
+    }
+
+    /// 0.72.0 / 0.73.0：EVEX.128/256 浮点算术核心（打包/广播/标量 × ADD/SUB/MUL/DIV/MIN/MAX）。
     #[allow(clippy::too_many_arguments)]
-    fn exec_evex_packed_fp_arith(
+    fn exec_evex_fp_arith(
         &mut self,
         evex: EvexPrefix,
         op2: u8,
@@ -2223,13 +2262,49 @@ impl Cpu {
         bits: u8,
         kind: u8,
         is_max: bool,
+        scalar: bool,
     ) -> Exec {
         let (reg, rm) = match self.modrm(c, evex.rex()) {
             Some(v) => v,
-            None => return Exec::Fault("EVEX 打包浮点 ModRM 截断".into()),
+            None => return Exec::Fault("EVEX 浮点 ModRM 截断".into()),
         };
         let rip_next = start.wrapping_add(c.p as u64);
-        let rhs = if evex.ll == 0 {
+        let mask = Self::xmm_lane_mask(bits as u32);
+        let vv = evex.vvvv as usize;
+        let a0 = self.xmm[vv];
+        let a1 = if evex.ll == 0 { 0 } else { self.ymm_hi[vv] };
+        let lane = |bits: u8, a: u64, b: u64| -> Result<u64, String> {
+            if op2 == 0x5d || op2 == 0x5f {
+                Ok(Self::fp_minmax_lane(bits, a, b, is_max))
+            } else {
+                Self::fp_lane(bits, kind, a, b)
+            }
+        };
+        if scalar {
+            let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let lo = match lane(bits, (a0 & mask) as u64, b) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            self.xmm[reg as usize] = (a0 & (u128::MAX ^ mask)) | (lo as u128);
+            self.ymm_hi[reg as usize] = 0;
+            return Exec::Normal;
+        }
+        let bcast_mem = evex.bcast && !matches!(rm, Operand::Reg(_));
+        let rhs = if bcast_mem {
+            let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let mut v = 0u128;
+            for i in 0..(128 / bits as usize) {
+                v |= (b as u128) << (i * bits as usize);
+            }
+            (v, v)
+        } else if evex.ll == 0 {
             match self.read_xmm(mem, &rm, rip_next) {
                 Ok(v) => (v, 0u128),
                 Err(e) => return Exec::Fault(e),
@@ -2240,26 +2315,20 @@ impl Cpu {
                 Err(e) => return Exec::Fault(e),
             }
         };
-        let vv = evex.vvvv as usize;
-        let lhs = (self.xmm[vv], if evex.ll == 0 { 0 } else { self.ymm_hi[vv] });
-        let mask = Self::xmm_lane_mask(bits as u32);
+        let lhs = (a0, a1);
         let lanes = if bits == 32 { 4 } else { 2 };
         let mut halves = [0u128; 2];
         for (h, hslot) in halves.iter_mut().enumerate().take(evex.ll as usize + 1) {
             let la = if h == 0 { lhs.0 } else { lhs.1 };
             let rb = if h == 0 { rhs.0 } else { rhs.1 };
             let mut out = 0u128;
-            for lane in 0..lanes {
-                let shift = lane * bits as usize;
+            for i in 0..lanes {
+                let shift = i * bits as usize;
                 let a = ((la >> shift) & mask) as u64;
                 let b = ((rb >> shift) & mask) as u64;
-                let r = if op2 == 0x5d || op2 == 0x5f {
-                    Self::fp_minmax_lane(bits, a, b, is_max)
-                } else {
-                    match Self::fp_lane(bits, kind, a, b) {
-                        Ok(v) => v,
-                        Err(e) => return Exec::Fault(e),
-                    }
+                let r = match lane(bits, a, b) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
                 };
                 out |= (r as u128) << shift;
             }

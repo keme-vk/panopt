@@ -6798,8 +6798,8 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             "aaa=1 写掩码未实现",
         ),
         (
-            vec![0x62, 0xF1, 0x74, 0x18, 0x58, 0xC2, 0xF4],
-            "b=1 广播未实现",
+            vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2, 0xF4],
+            "标量 pp=2 且 b=1 真机 #UD",
         ),
         (
             vec![0x62, 0xF1, 0x74, 0x00, 0x58, 0xC2, 0xF4],
@@ -6814,8 +6814,106 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             "map=0F38 未实现",
         ),
         (
-            vec![0x62, 0xF1, 0x7E, 0x08, 0x58, 0xC2, 0xF4],
-            "pp=2 标量未实现",
+            vec![0x62, 0xF1, 0xF6, 0x08, 0x58, 0xC2, 0xF4],
+            "pp=2 W=1 真机 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn evex_avx512_fp_scalar_bcast_semantic_anchors() {
+    // 0.73.0：EVEX 标量 SS/SD + 内存源广播 {1toN} 语义锚点（ADR 0073 / FVECT18）。
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let two_d = 2.0f64.to_bits() as u128;
+    let hi_tag = 0xDEAD_BEEF_5A5A_5A5Au128;
+
+    // 1) VADDSS xmm0, xmm1, xmm2（62 f1 76 08 58 c2）：仅低 32 位，高位取自 vvvv。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0x76, 0x08, 0x58, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = one | (hi_tag << 32);
+        c_.xmm[2] = two;
+    });
+    halted(&s, "VADDSS");
+    assert!(c.unsupported_opcodes.is_empty());
+    assert_eq!(c.xmm[0], 3.0f32.to_bits() as u128 | (hi_tag << 32));
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 2) VADDSD xmm0, xmm1, [rsi]（62 f1 f7 08 58 06）：内存 8 字节，高位取自 vvvv。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0xF7, 0x08, 0x58, 0x06, 0xF4], |c_, m_| {
+        c_.xmm[1] = two_d | (hi_tag << 64);
+        m_.write(0x9000, &3.0f64.to_bits().to_le_bytes()).unwrap();
+    });
+    halted(&s, "VADDSD");
+    assert_eq!(c.xmm[0], 5.0f64.to_bits() as u128 | (hi_tag << 64));
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 3) VADDPS xmm0, xmm1, [rsi]{1to4}（62 f1 74 18 58 06）：1.0 广播到 4 lane 后 +2.0。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0x74, 0x18, 0x58, 0x06, 0xF4], |c_, m_| {
+        let t = two | (two << 32) | (two << 64) | (two << 96);
+        c_.xmm[1] = t;
+        m_.write(0x9000, &one.to_le_bytes()).unwrap();
+    });
+    halted(&s, "VADDPS 广播");
+    let t3 = (3.0f32.to_bits() as u128)
+        | ((3.0f32.to_bits() as u128) << 32)
+        | ((3.0f32.to_bits() as u128) << 64)
+        | ((3.0f32.to_bits() as u128) << 96);
+    assert_eq!(c.xmm[0], t3);
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 4) VMAXPD ymm0, ymm1, [rsi]{1to2}（62 f1 f5 38 5f 06）：广播到 256 位全部 lane。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0xF5, 0x38, 0x5F, 0x06, 0xF4], |c_, m_| {
+        c_.xmm[1] = one;
+        c_.ymm_hi[1] = two_d;
+        m_.write(0x9000, &3.0f64.to_bits().to_le_bytes()).unwrap();
+    });
+    halted(&s, "VMAXPD 广播");
+    let t3d = 3.0f64.to_bits() as u128;
+    assert_eq!(c.xmm[0], t3d | (t3d << 64));
+    assert_eq!(c.ymm_hi[0], t3d | (t3d << 64));
+}
+
+#[test]
+fn evex_avx512_fp_scalar_bcast_illegal_and_out_of_scope_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0x06, 0xF4],
+            "标量 pp=2 b=1 内存源真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2, 0xF4],
+            "标量 pp=2 b=1 寄存器源真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0xF7, 0x18, 0x58, 0x06, 0xF4],
+            "标量 pp=3 b=1 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0xF6, 0x08, 0x58, 0x06, 0xF4],
+            "pp=2 W=1 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x77, 0x08, 0x58, 0x06, 0xF4],
+            "pp=3 W=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x28, 0x58, 0x06, 0xF4],
+            "标量 L'L=01 合法超子集",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x58, 0x58, 0x06, 0xF4],
+            "广播 L'L=10 512 位未实现",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x99, 0x58, 0x06, 0xF4],
+            "广播 z=1 aaa=1 写掩码未实现",
         ),
     ] {
         let (c, _, s) = run(&code);
