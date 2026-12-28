@@ -6794,8 +6794,8 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             "L'L=10 512 位未实现",
         ),
         (
-            vec![0x62, 0xF1, 0x74, 0x09, 0x58, 0xC2, 0xF4],
-            "aaa=1 写掩码未实现",
+            vec![0x62, 0xF1, 0x76, 0x98, 0x58, 0x06, 0xF4],
+            "z=1 aaa=1 标量 b=1 内存源真机 #UD",
         ),
         (
             vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2, 0xF4],
@@ -6889,7 +6889,7 @@ fn evex_avx512_fp_scalar_bcast_illegal_and_out_of_scope_are_reported() {
         ),
         (
             vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2, 0xF4],
-            "标量 pp=2 b=1 寄存器源真机 #UD",
+            "标量 pp=2 b=1 寄存器源真机忽略 b 位（合法超子集）",
         ),
         (
             vec![0x62, 0xF1, 0xF7, 0x18, 0x58, 0x06, 0xF4],
@@ -6912,8 +6912,87 @@ fn evex_avx512_fp_scalar_bcast_illegal_and_out_of_scope_are_reported() {
             "广播 L'L=10 512 位未实现",
         ),
         (
-            vec![0x62, 0xF1, 0x74, 0x99, 0x58, 0x06, 0xF4],
-            "广播 z=1 aaa=1 写掩码未实现",
+            vec![0x62, 0xF1, 0x74, 0x88, 0x58, 0x06, 0xF4],
+            "广播 z=1 aaa=0 真机 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn evex_avx512_fp_mask_kmov_semantic_anchors() {
+    // 0.74.0：KMOVW k1←r8d（C4 C1 78 92 C8）+ VADDPS ymm0, ymm1, ymm2 {k1}（62 F1 74 29 58 C2）。
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let three = 3.0f32.to_bits() as u128;
+    let old = 0xAA00_AA00_AA00_AA00_AA00_AA00_AA00_AA00u128;
+    let code = [
+        0xC4, 0xC1, 0x78, 0x92, 0xC8, 0x62, 0xF1, 0x74, 0x29, 0x58, 0xC2, 0xF4,
+    ];
+    let (c, _, s) = run_with(&code, |c_, _| {
+        c_.regs[8] = 0b0101;
+        c_.xmm[0] = old;
+        c_.ymm_hi[0] = old;
+        c_.xmm[1] = one | (one << 32) | (one << 64) | (one << 96);
+        c_.ymm_hi[1] = one | (one << 32) | (one << 64) | (one << 96);
+        c_.xmm[2] = two | (two << 32) | (two << 64) | (two << 96);
+        c_.ymm_hi[2] = two | (two << 32) | (two << 64) | (two << 96);
+    });
+    halted(&s, "KMOVW + VADDPS {k1}");
+    assert!(c.unsupported_opcodes.is_empty());
+    assert_eq!(c.kregs[1], 0b0101);
+    assert_eq!(
+        c.xmm[0],
+        three | (old & 0xFFFF_FFFFu128 << 32) | (three << 64) | (old & 0xFFFF_FFFFu128 << 96)
+    );
+    assert_eq!(
+        c.ymm_hi[0], old,
+        "k1 低 4 lane 仅置位 0/2，高 4 lane 全部合并目的旧值"
+    );
+
+    // z=1 归零：禁用 lane 清零，且标量高位仍取自 EVEX.vvvv 第一源。
+    let code_z = [0x62, 0xF1, 0x76, 0x89, 0x58, 0xC2, 0xF4];
+    let hi_tag = 0xDEAD_BEEF_CAFE_BABEu128;
+    let (c, _, s) = run_with(&code_z, |c_, _| {
+        c_.xmm[0] = 0xAAAA_AAAA | (old << 32);
+        c_.xmm[1] = one | (hi_tag << 32);
+        c_.xmm[2] = two;
+        c_.kregs[1] = 0;
+    });
+    halted(&s, "VADDSS {k1}{z}");
+    assert_eq!(c.xmm[0], hi_tag << 32);
+    assert_eq!(c.ymm_hi[0], 0);
+}
+
+#[test]
+fn evex_avx512_fp_mask_kmov_illegal_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0xC5, 0xF0, 0x92, 0xC8, 0xF4],
+            "KMOV vvvv≠1111b 真机 #UD",
+        ),
+        (vec![0xC5, 0xFC, 0x92, 0xC8, 0xF4], "KMOV L=1 真机 #UD"),
+        (
+            vec![0xC4, 0xE1, 0x7B, 0x90, 0xC8, 0xF4],
+            "KMOV pp/W 错配真机 #UD",
+        ),
+        (
+            vec![0xC5, 0xF8, 0x91, 0xC1, 0xF4],
+            "KMOV 0x91 mod=3 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0x61, 0xF8, 0x90, 0xC1, 0xF4],
+            "KMOV k≥8 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x88, 0x58, 0x06, 0xF4],
+            "EVEX z=1 aaa=0 真机 #UD",
         ),
     ] {
         let (c, _, s) = run(&code);

@@ -117,6 +117,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.73.0：EVEX 标量 SS/SD + 内存源广播 {1toN} → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT18（864 行）+ 真机精确编码复核。
         "avx512_fp_scalar_bcast",
+        # 0.74.0：EVEX 写掩码 {k1..k7} / 归零 {z} + KMOVW/KMOVD/KMOVQ → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT19（2016 行）+ 真机精确编码复核。
+        "avx512_fp_mask_kmov",
     }
 )
 REGS = [

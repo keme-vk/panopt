@@ -245,11 +245,19 @@ fn parse_state_fields(kv: &[&str]) -> Result<BackendState, String> {
         Some(v) => parse_hex(v)? as u8,
         None => 0,
     };
+    // 0.74.0：k0..k7 为 AVX-512 架构可见状态；旧 PFBT v1 轨迹缺省视为全 0。
+    let k_list = match opt_field(kv, "k") {
+        Some(v) => parse_hex_list(v, 8)?,
+        None => vec![0; 8],
+    };
+    let mut kregs = [0u64; 8];
+    kregs.copy_from_slice(&k_list);
     Ok(BackendState {
         regs,
         xmm,
         ymm_hi,
         vex_vvvv,
+        kregs,
         rip,
         flags: parse_hex(field(kv, "flags")?)?,
         halted,
@@ -389,12 +397,19 @@ fn fmt_state(a: &BackendState) -> String {
         .map(|v| format!("{v:032x}"))
         .collect::<Vec<_>>()
         .join(",");
+    let kregs = a
+        .kregs
+        .iter()
+        .map(|v| format!("{v:016x}"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "regs={} xmm={} ymm={} vvvv={:#x} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
+        "regs={} xmm={} ymm={} vvvv={:#x} k={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
         regs,
         xmm,
         ymm,
         a.vex_vvvv,
+        kregs,
         a.rip,
         a.flags,
         u8::from(a.halted),

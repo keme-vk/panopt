@@ -6,7 +6,8 @@
 //! - 双源：0F 58/5C/59/5E/5D/5F × PS(pp=0,W=0)/PD(pp=1,W=1) × L=0/1 = 24 形态；
 //! - EVEX.vvvv 第一源、ModRM.rm 第二源；L=0 写 XMM 并清零 YMM 高半；
 //!   源向量与内存源不修改；不写 EFLAGS；
-//! - 真机 #UD 形态与超出子集的合法 EVEX 形态（512 位/写掩码/标量 L=1/寄存器扩展）
+//! - 真机 #UD 形态与超出子集的合法 EVEX 形态（512 位/标量 L=1/寄存器扩展；
+//!   写掩码与归零 0.74.0 已支持）
 //!   均显式 Fault + `unsupported_opcodes` 留痕；0.73.0 起本表形态逐行全量消费不变，
 //!   标量 SS/SD 与内存源广播 {1toN} 由 FVECT18 单独覆盖（见 ADR 0073）。
 //!
@@ -325,9 +326,8 @@ fn avx512_fp_arith_illegal_and_out_of_scope_forms_fault_and_record() {
         ("L'L=11", evex(0xF1, base_p1, 0x68, 0x58, 0x06, None)),
         ("z=1 aaa=0", evex(0xF1, base_p1, 0x88, 0x58, 0x06, None)),
         ("L'L=10 512 位", evex(0xF1, base_p1, 0x48, 0x58, 0x06, None)),
-        ("aaa=1 写掩码", evex(0xF1, base_p1, 0x09, 0x58, 0x06, None)),
         (
-            "b=1 广播 0.73.0 已支持，此处测 b=1 且 z=1 aaa=0 #UD",
+            "b=1 广播 0.73.0 已支持、写掩码/归零 0.74.0 已支持，此处测 b=1 且 z=1 aaa=0 #UD",
             evex(0xF1, base_p1, 0x98, 0x58, 0x06, None),
         ),
         ("V'=0", evex(0xF1, base_p1, 0x00, 0x58, 0x06, None)),

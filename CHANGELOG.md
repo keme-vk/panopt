@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.73.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.74.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,31 @@
 
 
 
+
+## [0.74.0] · 2026-12-28 · EVEX 写掩码 {k1..k7} / 归零 {z} + KMOVW/KMOVD/KMOVQ + FVECT19 期望值表
+
+### 1. 指令与状态（ADR 0074）
+
+- `Cpu` / `BackendState` 新增 `kregs: [u64; 8]`（`k0..k7`），逐位纳入差分/见证；PFBT v1 可选 `k=` 字段向后兼容（旧轨迹缺省全 0）；`diff_state` 与 `diff_state_semantic` 均逐位比较 `kregs`。
+- `exec_evex_fp_arith` 在既有 60 形态（24 打包 + 36 标量/广播）上接受 `EVEX.aaa=1..7` 与 `z=0/1`：`z=0` 合并（禁用 lane 保留目的旧值）、`z=1` 归零（禁用 lane 清零）；`aaa=0` 全 lane 启用，`z=1 且 aaa=0` 真机 #UD；标量掩码仅作用于低 32/64 位，`XMM[127:bits]` 恒取自 `EVEX.vvvv` 第一源；L=0 清 YMM 高半；k 寄存器与源向量、内存源不变，不写 EFLAGS。
+- 新增 `exec_vex_kmov` 覆盖 `KMOVW/KMOVD/KMOVQ`（VEX.L=0，map=0F，op=90..93）：`0x90` `k←k/mem`、`0x91` `mem←k`、`0x92` `k←GPR`、`0x93` `GPR←k`，宽度矩阵 `(pp,W)` 与 `vvvv=1111b/L=0` 要求按真机逐项核准；写入 k 或 16/32 位 GPR 零扩展到 64 位；非法形态 #UD → 显式 Fault + `unsupported_opcodes` 留痕。
+- **0.73.0 标定细化**：标量 `pp=2/3 且 b=1` 时仅内存源为真机 #UD，`b=1 且 mod=3` 寄存器源真机忽略 b 位（合法超子集）；解释器保留 fail-closed Fault + 报表行为不变，仅将寄存器源 Fault 文案改为「合法超子集」，避免误报真机非法。无执行语义错算，REG 仍 16 条。
+- 真机黑盒标定（AMD EPYC 9K65）：`#UD`/合法扫描 6144 项 + 打包合并/归零 2400 项 + 标量合并/归零 384 项 + 广播合并/归零 672 项合法（另 96 项 `z=1,aaa=0` #UD）全部 **bad=0**；KMOV 编码/#UD/位宽语义逐项核准。
+
+### 2. FVECT19 期望值表（`PANOPT-FVECT19`）
+
+- `differential/float_vectors_avx512_fp_mask.py` → `float_vectors_avx512_fp_mask.json`：**2016 行**（36 形态 × `aaa=1..7` × `z=0/1` × 4 组 `kmask`），digest `0x8fb6da8749e8c062`，行格式 `op|l|kind|dst|reg|src|mem|aaa|kmask|z|expect|flags`；纯标准库离线工具。
+- 独立 Python 精确有理数（`Fraction`）IEEE-754 RNE 语义模型：`--verify bad=0`；`--host-probe` 真机独立 `.s` 精确编码 runner 逐行核对 **2016/2016 bad 0**（断言 256 位目的/源向量、k0..k7、内存源与 EFLAGS 不变、L=0 YMM 高半清零）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_fp_mask.rs` 4 条（2016 行逐行驱动、KMOV 全形态语义与非法 #UD、标量高位/归零/掩码合并边界）；`opcode_coverage.rs` +2 条（230→**232**），既有 0.72.0/0.73.0 负例移除「写掩码未实现」过时断言；全量 debug / release 各 836→**844**。
+- 差分 case 130→**131**（`avx512_fp_mask_kmov`：1766 字节代码、24 个输出块覆盖 256 位 ymm0 + k1 + k2，复用 `AVX2_INTMUL_DATA` 2048 字节数据区，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 89→**91**）；`cpu-diff --verbose` `cases:131 steps:2779 diffs:0 equal:true`；`--inject` `cases:131 diffs:2233 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX/KMOV → 桥白名单 20→**21**（`skipped 21 unicorn-unsupported`），可运行 case 仍 110，`--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h 同步（FVECT10..FVECT19、ADR 0057..0074），Gate 5e 增加 FVECT19 契约校验。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.73.0→**0.74.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.73.0] · 2026-12-28 · EVEX 标量 SS/SD + 内存源广播 {1toN} + FVECT18 期望值表
 

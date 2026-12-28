@@ -89,7 +89,8 @@ impl VexPrefix {
 /// 字段按 Intel SDM §2.3.5：P0 = `[R X B R' mmmmm]`（R/X/B/R' 为反转位，
 /// 0 = 寄存器/寻址扩展；mmmmm=1 表示 0F map）；P1 = `[W vvvv 1 pp]`（vvvv
 /// 已反转成常规寄存器号 0..15）；P2 = `[z L'L b V' aaa]`。
-/// 本版最小子集只接受 P0=0xF1（无扩展）、L'L=0/1、z=0、b=0、V'=1、aaa=0。
+/// 本版子集接受 P0=0xF1（无扩展）、L'L=0/1、V'=1、z/aaa（含写掩码与归零）；
+/// 其余形态由 `exec_evex` 按真机 #UD 或合法超子集 fail-closed 收口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvexPrefix {
     pub p0: u8,
@@ -186,6 +187,12 @@ pub struct Cpu {
     /// 路径恒为 0 且不被读取（legacy 的 XMM 指令 vvvv 位不用）。这也是一个显式
     /// 的「VEX 第三源」状态字段，计入 `BackendState.vex_vvvv` 便于差分。
     pub vex_vvvv: u8,
+    /// 0.74.0 / WP3.7：AVX-512 写掩码寄存器 k0..k7（每个 64 位，本阶段使用低 16 位）。
+    ///
+    /// `k0` 在 EVEX 编码中 `aaa=0` 表示「无掩码」，但仍是可由 `KMOV*` 读写的普通
+    /// 64 位寄存器；`k1..k7` 由 `EVEX.aaa` 选中，按 lane 位控制合并/归零。
+    /// 逐位纳入 `BackendState.kregs` 供差分/见证比较。
+    pub kregs: [u64; 8],
 }
 
 impl Default for Cpu {
@@ -216,6 +223,7 @@ impl Cpu {
             x87_tag: 0xFFFF,
             ymm_hi: [0; 16],
             vex_vvvv: 0,
+            kregs: [0; 8],
         }
     }
 
@@ -2181,12 +2189,12 @@ impl Cpu {
         if evex.ll == 2 {
             return reject(self, "EVEX L'L=10（512 位 ZMM）未实现".into());
         }
-        if evex.aaa != 0 || evex.z || !evex.vp {
+        if !evex.vp {
             return reject(
                 self,
                 format!(
-                    "EVEX 写掩码/归零/V' 未实现（aaa={} z={} b={} V'={}）",
-                    evex.aaa, evex.z as u8, evex.bcast as u8, evex.vp as u8
+                    "EVEX V'=0 未实现（aaa={} z={} b={}）",
+                    evex.aaa, evex.z as u8, evex.bcast as u8
                 ),
             );
         }
@@ -2214,13 +2222,8 @@ impl Cpu {
                 )
             }
         };
-        if scalar {
-            if evex.bcast {
-                return reject(self, "EVEX 标量 pp=2/3 与 b=1 非法（#UD）".into());
-            }
-            if evex.ll != 0 {
-                return reject(self, "EVEX 标量 L'L=01（256 位）超出本子集".into());
-            }
+        if scalar && evex.ll != 0 {
+            return reject(self, "EVEX 标量 L'L=01（256 位）超出本子集".into());
         }
         self.exec_evex_fp_arith(evex, op2, c, mem, start, bits, kind, is_max, scalar)
     }
@@ -2268,8 +2271,24 @@ impl Cpu {
             Some(v) => v,
             None => return Exec::Fault("EVEX 浮点 ModRM 截断".into()),
         };
+        // 0.74.0 真机标定细化：标量 pp=2/3 且 b=1 时，内存源 #UD，寄存器源
+        // 则忽略 b 位按普通标量执行（合法但超出本阶段子集 → Fault + 报表留痕，
+        // 不宣称 #UD；见 ADR 0074）。
+        if scalar && evex.bcast {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return if matches!(rm, Operand::Reg(_)) {
+                Exec::Fault("EVEX 标量 b=1 寄存器源超出本子集（真机忽略 b 位）".into())
+            } else {
+                Exec::Fault("EVEX 标量 pp=2/3 与 b=1 内存源非法（#UD）".into())
+            };
+        }
         let rip_next = start.wrapping_add(c.p as u64);
         let mask = Self::xmm_lane_mask(bits as u32);
+        let kbits = if evex.aaa == 0 {
+            0xFFFFu16
+        } else {
+            self.kregs[evex.aaa as usize] as u16
+        };
         let vv = evex.vvvv as usize;
         let a0 = self.xmm[vv];
         let a1 = if evex.ll == 0 { 0 } else { self.ymm_hi[vv] };
@@ -2280,15 +2299,30 @@ impl Cpu {
                 Self::fp_lane(bits, kind, a, b)
             }
         };
+        let dst0 = self.xmm[reg as usize];
+        let dst1 = if evex.ll == 0 {
+            0
+        } else {
+            self.ymm_hi[reg as usize]
+        };
         if scalar {
             let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
                 Ok(v) => v,
                 Err(e) => return Exec::Fault(e),
             };
-            let lo = match lane(bits, (a0 & mask) as u64, b) {
-                Ok(v) => v,
-                Err(e) => return Exec::Fault(e),
+            let enabled = kbits & 1 != 0;
+            let lo = if enabled {
+                match lane(bits, (a0 & mask) as u64, b) {
+                    Ok(v) => v,
+                    Err(e) => return Exec::Fault(e),
+                }
+            } else if evex.z {
+                0
+            } else {
+                (dst0 & mask) as u64
             };
+            // 标量高位 [127:bits] 恒取自第一源（真机标定，z=0/1 与 k 位均不影响），
+            // L=0 清 YMM 高半。
             self.xmm[reg as usize] = (a0 & (u128::MAX ^ mask)) | (lo as u128);
             self.ymm_hi[reg as usize] = 0;
             return Exec::Normal;
@@ -2316,19 +2350,28 @@ impl Cpu {
             }
         };
         let lhs = (a0, a1);
+        let dst = (dst0, dst1);
         let lanes = if bits == 32 { 4 } else { 2 };
         let mut halves = [0u128; 2];
         for (h, hslot) in halves.iter_mut().enumerate().take(evex.ll as usize + 1) {
             let la = if h == 0 { lhs.0 } else { lhs.1 };
             let rb = if h == 0 { rhs.0 } else { rhs.1 };
+            let old = if h == 0 { dst.0 } else { dst.1 };
             let mut out = 0u128;
             for i in 0..lanes {
                 let shift = i * bits as usize;
-                let a = ((la >> shift) & mask) as u64;
-                let b = ((rb >> shift) & mask) as u64;
-                let r = match lane(bits, a, b) {
-                    Ok(v) => v,
-                    Err(e) => return Exec::Fault(e),
+                let enabled = (kbits >> (h * lanes + i)) & 1 != 0;
+                let r = if enabled {
+                    let a = ((la >> shift) & mask) as u64;
+                    let b = ((rb >> shift) & mask) as u64;
+                    match lane(bits, a, b) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    }
+                } else if evex.z {
+                    0
+                } else {
+                    ((old >> shift) & mask) as u64
                 };
                 out |= (r as u128) << shift;
             }
@@ -2553,6 +2596,128 @@ impl Cpu {
         }
     }
 
+    /// 0.74.0 / WP3.7：KMOVW/KMOVD/KMOVQ（VEX.L=0，map=0F，op=90..93）。
+    ///
+    /// 真机精确编码标定（GNU as / objdump 逐条核准，见 ADR 0074）：
+    /// - `0x90`：`k_dst ← k_src`（mod=3）或 `k_dst ← mem`（mod≠3）；
+    /// - `0x91`：`mem ← k_src`（mod=3 真机 #UD）；
+    /// - `0x92`：`k_dst ← GPR`（仅 mod=3，reg=k、rm=GPR）；
+    /// - `0x93`：`GPR ← k_src`（仅 mod=3，reg=GPR、rm=k）。
+    ///   宽度矩阵（pp/W）：`0x90/0x91` 为 `(0,0)→W(2B)`、`(1,1)→D(4B)`、`(0,1)→Q(8B)`；
+    ///   `0x92/0x93` 为 `(0,0)→W(2B)`、`(3,0)→D(4B)`、`(3,1)→Q(8B)`。
+    ///   `VEX.vvvv` 编码必须为 1111b（内部 `vvvv=0`）、`L=0`；k 寄存器仅 k0..k7；
+    ///   写入 k 或 16/32 位 GPR 均零扩展到 64 位；不写 EFLAGS。
+    fn exec_vex_kmov(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!("VEX KMOV {msg}"))
+        };
+        if vex.vvvv != 0 || vex.l {
+            return reject(self, "需 vvvv=1111b 且 L=0（#UD）".into());
+        }
+        let nbytes = match (op, vex.pp, vex.w) {
+            (0x90 | 0x91, 0, false) => 2usize,
+            (0x90 | 0x91, 1, true) => 4,
+            (0x90 | 0x91, 0, true) => 8,
+            (0x92 | 0x93, 0, false) => 2,
+            (0x92 | 0x93, 3, false) => 4,
+            (0x92 | 0x93, 3, true) => 8,
+            _ => {
+                return reject(
+                    self,
+                    format!(
+                        "op={op:02X} pp={} W={} 非法组合（#UD）",
+                        vex.pp, vex.w as u8
+                    ),
+                )
+            }
+        };
+        let (reg, rm) = match self.modrm(c, vex.rex()) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX KMOV ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let kmask = if nbytes == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (nbytes * 8)) - 1
+        };
+        match op {
+            0x90 => {
+                if reg >= 8 {
+                    return reject(self, "目的 k 寄存器越界（#UD）".into());
+                }
+                let v = match rm {
+                    Operand::Reg(src) => {
+                        if src >= 8 {
+                            return reject(self, "源 k 寄存器越界（#UD）".into());
+                        }
+                        self.kregs[src as usize]
+                    }
+                    Operand::Mem(a) => {
+                        let mut buf = [0u8; 8];
+                        if let Err(e) = mem.read(a, &mut buf[..nbytes]) {
+                            return Exec::Fault(format!("KMOV 源内存读取失败: {e}"));
+                        }
+                        u64::from_le_bytes(buf)
+                    }
+                    Operand::RipRel(d) => {
+                        let mut buf = [0u8; 8];
+                        if let Err(e) =
+                            mem.read(rip_next.wrapping_add(d as u64), &mut buf[..nbytes])
+                        {
+                            return Exec::Fault(format!("KMOV 源 rip 相对读取失败: {e}"));
+                        }
+                        u64::from_le_bytes(buf)
+                    }
+                };
+                self.kregs[reg as usize] = v & kmask;
+                Exec::Normal
+            }
+            0x91 => {
+                if reg >= 8 {
+                    return reject(self, "源 k 寄存器越界（#UD）".into());
+                }
+                let addr = match rm {
+                    Operand::Mem(a) => a,
+                    Operand::RipRel(d) => rip_next.wrapping_add(d as u64),
+                    Operand::Reg(_) => return reject(self, "mod=3 非法（#UD）".into()),
+                };
+                let bytes = (self.kregs[reg as usize] & kmask).to_le_bytes();
+                if let Err(e) = mem.write(addr, &bytes[..nbytes]) {
+                    return Exec::Fault(format!("KMOV 目的内存写入失败: {e}"));
+                }
+                Exec::Normal
+            }
+            0x92 => {
+                if reg >= 8 {
+                    return reject(self, "目的 k 寄存器越界（#UD）".into());
+                }
+                let src = match rm {
+                    Operand::Reg(i) => self.regs[i as usize],
+                    _ => return reject(self, "仅允许 mod=3 寄存器源（#UD）".into()),
+                };
+                self.kregs[reg as usize] = src & kmask;
+                Exec::Normal
+            }
+            _ => {
+                let src = match rm {
+                    Operand::Reg(i) if i < 8 => self.kregs[i as usize],
+                    _ => return reject(self, "仅允许 mod=3 且 k 源寄存器（#UD）".into()),
+                };
+                self.regs[reg as usize] = src & kmask;
+                Exec::Normal
+            }
+        }
+    }
+
     /// 0.61.0：VEX 0F map 128 位子集。
     #[allow(clippy::too_many_arguments)]
     fn exec_vex_0f(
@@ -2570,6 +2735,8 @@ impl Cpu {
         let pp = vex.pp;
         let w = vex.w;
         match op {
+            // 0.74.0：KMOVW/KMOVD/KMOVQ（仅 L=0；L=1 在 256 位分派中 #UD）。
+            0x90..=0x93 => self.exec_vex_kmov(vex, op, c, mem, start),
             // VZEROUPPER（C5 F8 77 / L=0）：清零全部 YMM 高 128 位。
             // VZEROALL（C5 FC 77 / L=1）：清零全部 YMM（低 XMM 与高 128 位都清）。
             0x77 => {
@@ -4004,6 +4171,11 @@ impl Cpu {
     ) -> Exec {
         let pp = vex.pp;
         match op {
+            // 0.74.0：KMOV 要求 L=0，VEX.256 形态真机 #UD。
+            0x90..=0x93 => {
+                self.unsupported_opcodes.insert(0x0f00 | op as u16);
+                Exec::Fault("VEX.256 KMOV 非法（#UD）".into())
+            }
             // VZEROALL（C5 FC 77，L=1）：清零全部 YMM（低 128 + 高 128）。
             // VZEROUPPER（C5 F8 77，L=0）在 128 位路径处理。
             0x77 => {

@@ -355,17 +355,20 @@ fn avx512_fp_scalar_bcast_illegal_and_out_of_scope_forms_fault_and_record() {
         ("L'L=11", evex(0xF1, base_p1, 0x68, 0x58, 0x06, None)),
         ("z=1 aaa=0", evex(0xF1, base_p1, 0x88, 0x58, 0x06, None)),
         (
-            "z=1 aaa=1 b=1 归零写掩码",
-            evex(0xF1, base_p1, 0x98, 0x58, 0x06, None),
+            "z=1 aaa=1 标量 b=1 内存源 #UD",
+            evex(0xF1, scalar_p1, 0x98, 0x58, 0x06, None),
         ),
         ("L'L=10 512 位", evex(0xF1, base_p1, 0x48, 0x58, 0x06, None)),
-        ("aaa=1 写掩码", evex(0xF1, base_p1, 0x09, 0x58, 0x06, None)),
+        (
+            "aaa=1 标量 L'L=01 合法超子集",
+            evex(0xF1, scalar_p1, 0x29, 0x58, 0x06, None),
+        ),
         (
             "标量 b=1 内存源 #UD",
             evex(0xF1, scalar_p1, 0x18, 0x58, 0x06, None),
         ),
         (
-            "标量 b=1 寄存器源 #UD",
+            "标量 b=1 寄存器源合法超子集（真机忽略 b 位）",
             evex(0xF1, scalar_p1, 0x18, 0x58, 0xC2, None),
         ),
         (
