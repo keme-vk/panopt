@@ -2514,6 +2514,7 @@ impl Cpu {
             (1, 0x04..=0x0b | 0x1c..=0x1e | 0x28 | 0x40) => {
                 self.exec_vex_avx2_intmul(vex, op, c, rex, mem, start)
             }
+            (1, 0x38..=0x3f) => self.exec_vex_avx2_minmax(vex, op, c, rex, mem, start),
             (1, 0x20..=0x25 | 0x30..=0x35) => {
                 self.exec_vex_avx2_extend(vex, op, c, rex, mem, start)
             }
@@ -3423,6 +3424,124 @@ impl Cpu {
                 }
             }
             _ => return reject(self),
+        }
+        let mut lo = 0u128;
+        let mut hi = 0u128;
+        for i in 0..16 {
+            lo |= (out[i] as u128) << (8 * i);
+            hi |= (out[16 + i] as u128) << (8 * i);
+        }
+        self.xmm[reg as usize] = lo;
+        self.ymm_hi[reg as usize] = hi;
+        Exec::Normal
+    }
+
+    /// 0.71.0：AVX2/SSE4.1 有符号/无符号整数极值（VPMIN/VPMAX，8/16/32 位 lane）。
+    ///
+    /// 真机黑盒标定（见 ADR 0071 / PANOPT-FVECT16）：
+    /// - 8 个 opcode × L=0/1 = 16 个形态；`VEX.W` 忽略、`pp≠66` 真机 #UD；
+    /// - 双源第一源取 `VEX.vvvv`，第二源取 ModRM.rm（寄存器或 `dst_bits/8` 字节内存源）；
+    /// - 逐 lane 有符号/无符号取最小/最大，L=0 清 YMM 高半；
+    /// - 源向量与内存源不变、不写 EFLAGS。
+    fn exec_vex_avx2_minmax(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} 整数极值形态未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        if vex.pp != 1 {
+            return reject(self);
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 整数极值 ModRM 截断".into()),
+        };
+        let dst_bits = if vex.l { 256usize } else { 128usize };
+        let src_bytes = dst_bits / 8;
+        let mask = |bits: u32| -> u128 { (1u128 << bits) - 1 };
+        let sext = |v: u128, bits: u32| -> i128 {
+            let x = (v & mask(bits)) as i128;
+            if x & (1i128 << (bits - 1)) != 0 {
+                x - (1i128 << bits)
+            } else {
+                x
+            }
+        };
+        let get_lane = |v: &[u8; 32], idx: usize, bits: usize| -> u128 {
+            let off = idx * (bits / 8);
+            let mut w = 0u128;
+            for b in 0..(bits / 8) {
+                w |= (v[off + b] as u128) << (8 * b);
+            }
+            w
+        };
+        let put_lane = |out: &mut [u8; 32], idx: usize, bits: usize, val: u128| {
+            let off = idx * (bits / 8);
+            for b in 0..(bits / 8) {
+                out[off + b] = (val >> (8 * b)) as u8;
+            }
+        };
+        let mut a = [0u8; 32];
+        let vv = self.vex_vvvv as usize;
+        a[..16].copy_from_slice(&self.xmm[vv].to_le_bytes());
+        if vex.l {
+            a[16..].copy_from_slice(&self.ymm_hi[vv].to_le_bytes());
+        }
+        let mut b = [0u8; 32];
+        match rm {
+            Operand::Reg(i) => {
+                b[..16].copy_from_slice(&self.xmm[i as usize].to_le_bytes());
+                if vex.l {
+                    b[16..].copy_from_slice(&self.ymm_hi[i as usize].to_le_bytes());
+                }
+            }
+            _ => match self.op_addr(&rm, start.wrapping_add(c.p as u64)) {
+                Some(addr) => {
+                    if let Err(e) = mem.read(addr, &mut b[..src_bytes]) {
+                        return Exec::Fault(format!("VEX AVX2 整数极值内存读取失败: {e}"));
+                    }
+                }
+                None => return reject(self),
+            },
+        }
+        let (bits, sgn, is_min) = match op {
+            0x38 => (8usize, true, true), // VPMINSB
+            0x39 => (32, true, true),     // VPMINSD
+            0x3a => (16, false, true),    // VPMINUW
+            0x3b => (32, false, true),    // VPMINUD
+            0x3c => (8, true, false),     // VPMAXSB
+            0x3d => (32, true, false),    // VPMAXSD
+            0x3e => (16, false, false),   // VPMAXUW
+            0x3f => (32, false, false),   // VPMAXUD
+            _ => return reject(self),
+        };
+        let n = dst_bits / bits;
+        let mut out = [0u8; 32];
+        for i in 0..n {
+            let av = get_lane(&a, i, bits);
+            let bv = get_lane(&b, i, bits);
+            let r = if sgn {
+                let x = sext(av, bits as u32);
+                let y = sext(bv, bits as u32);
+                (if is_min { x.min(y) } else { x.max(y) }) as u128
+            } else if is_min {
+                av.min(bv)
+            } else {
+                av.max(bv)
+            };
+            put_lane(&mut out, i, bits, r & mask(bits as u32));
         }
         let mut lo = 0u128;
         let mut hi = 0u128;

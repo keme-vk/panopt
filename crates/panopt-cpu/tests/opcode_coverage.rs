@@ -6584,3 +6584,105 @@ fn vex_avx2_intmul_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx2_minmax_semantic_anchors() {
+    // 0.71.0：AVX2/SSE4.1 有符号/无符号整数极值语义锚点（完整 384 行见 FVECT16 / ADR 0071）。
+    // VEX.vvvv=1 → b2=0x71(L=0)/0x75(L=1)/0xF1(W=1,L=0)；modrm 0xC2=ymm0,ymm1,ymm2；0x06=[rsi]。
+    // 1) VPMINSB xmm0, xmm1, xmm2（c4 e2 71 38 c2）：有符号字节 min，-128 < 127、7 > 1。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x38, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0000_0000_0000_0000_0000_0000_0007_0080u128;
+        c_.xmm[2] = 0x0000_0000_0000_0000_0000_0000_0001_007Fu128;
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPMINSB xmm");
+    assert_eq!(c.xmm[0], 0x0000_0000_0000_0000_0000_0000_0001_0080u128);
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.flags, 0x202);
+
+    // 2) VPMINSD xmm0, xmm1, [rsi]（c4 e2 71 39 06）：有符号 32 位 min，-1 < 2、5 > -3。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x39, 0x06, 0xF4], |c_, m_| {
+        m_.write(
+            0x9000,
+            &[
+                0x02, 0, 0, 0, 0xFD, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        c_.xmm[1] = 0x0000_0005_FFFF_FFFFu128;
+    });
+    halted(&s, "VPMINSD xmm");
+    assert_eq!(c.xmm[0], 0xFFFF_FFFD_FFFF_FFFFu128);
+
+    // 3) VPMINUW ymm0, ymm1, ymm2（c4 e2 75 3a c2）：无符号 16 位 min，0xFFFF > 0x8000。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x3A, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0001_FFFFu128;
+        c_.ymm_hi[1] = 0x0001_FFFFu128;
+        c_.xmm[2] = 0x0002_8000u128;
+        c_.ymm_hi[2] = 0x0002_8000u128;
+    });
+    halted(&s, "VPMINUW ymm");
+    assert_eq!(c.xmm[0], 0x0001_8000u128);
+    assert_eq!(c.ymm_hi[0], 0x0001_8000u128);
+
+    // 4) VPMINUD xmm0, xmm1, xmm2（c4 e2 71 3b c2）：无符号 32 位 min，0x80000000 < 0xFFFFFFFF。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x3B, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0000_0003_FFFF_FFFFu128;
+        c_.xmm[2] = 0x0000_0002_8000_0000u128;
+    });
+    halted(&s, "VPMINUD xmm");
+    assert_eq!(c.xmm[0], 0x0000_0002_8000_0000u128);
+
+    // 5) VPMAXSB xmm0, xmm1, xmm2（c4 e2 71 3c c2）：有符号字节 max，127 > -128、7 > 1。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x3C, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0007_0080u128;
+        c_.xmm[2] = 0x0001_007Fu128;
+    });
+    halted(&s, "VPMAXSB xmm");
+    assert_eq!(c.xmm[0], 0x0007_007Fu128);
+
+    // 6) VPMAXSD xmm0, xmm1, xmm2（c4 e2 71 3d c2）：有符号 32 位 max，5 > 1、-1 > -3。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x3D, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0000_0005_FFFF_FFFFu128;
+        c_.xmm[2] = 0x0000_0002_0000_0001u128;
+    });
+    halted(&s, "VPMAXSD xmm");
+    assert_eq!(c.xmm[0], 0x0000_0005_0000_0001u128);
+
+    // 7) VPMAXUW xmm0, xmm1, xmm2（c4 e2 71 3e c2）：无符号 16 位 max，0xFFFF > 0x8000。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x3E, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0001_FFFFu128;
+        c_.xmm[2] = 0x0002_8000u128;
+    });
+    halted(&s, "VPMAXUW xmm");
+    assert_eq!(c.xmm[0], 0x0002_FFFFu128);
+
+    // 8) VPMAXUD W=1（c4 e2 f1 3f c2）：VEX.W 忽略，语义与 W=0 一致。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xF1, 0x3F, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0000_0003_FFFF_FFFFu128;
+        c_.xmm[2] = 0x0000_0002_8000_0000u128;
+    });
+    halted(&s, "VPMAXUD W=1");
+    assert_eq!(c.xmm[0], 0x0000_0003_FFFF_FFFFu128);
+    assert!(c.unsupported_opcodes.is_empty());
+}
+
+#[test]
+fn vex_avx2_minmax_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC4, 0xE2, 0x70, 0x38, 0x06, 0xF4], "VPMINSB pp=none"),
+        (vec![0xC4, 0xE2, 0x72, 0x3B, 0x06, 0xF4], "VPMINUD pp=F3"),
+        (vec![0xC4, 0xE2, 0x73, 0x3F, 0x06, 0xF4], "VPMAXUD pp=F2"),
+        (
+            vec![0xC4, 0xE2, 0x74, 0x3C, 0x06, 0xF4],
+            "VPMAXSB pp=none L=1",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
