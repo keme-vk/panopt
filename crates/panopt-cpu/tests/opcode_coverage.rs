@@ -7121,8 +7121,8 @@ fn vex_avx512_opmask_arith_illegal_forms_are_reported() {
             "KUNPCK pp=66 W=1 真机 #UD",
         ),
         (
-            vec![0xC4, 0xE1, 0x6D, 0x4A, 0xCB, 0xF4],
-            "KADD pp=66 W=0 超子集别名",
+            vec![0xC4, 0xE1, 0x8F, 0x4A, 0xCB, 0xF4],
+            "KADD pp=F2 W=0 真机 #UD",
         ),
         (vec![0xC5, 0xEC, 0x4A, 0x0B, 0xF4], "KADD mod≠3 真机 #UD"),
         (
@@ -7130,12 +7130,145 @@ fn vex_avx512_opmask_arith_illegal_forms_are_reported() {
             "KSHIFTL pp=0 真机 #UD",
         ),
         (
-            vec![0xC4, 0xE3, 0x79, 0x30, 0xCA, 0x03, 0xF4],
-            "KSHIFTR W=0 8 位超子集别名",
+            vec![0xC4, 0xE3, 0x78, 0x30, 0xCA, 0x03, 0xF4],
+            "KSHIFTR pp=0 W=0 真机 #UD",
         ),
         (
             vec![0xC4, 0xE3, 0x71, 0x33, 0xCA, 0x03, 0xF4],
             "KSHIFTL vvvv≠1111b 真机 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn vex_avx512_opmask_byte_semantic_anchors() {
+    // KANDB k1,k2,k3（c5 ed 41 cb）：仅低 8 位按位与，零扩展，不写 EFLAGS。
+    let (c, _, s) = run_with(&[0xC5, 0xED, 0x41, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xFF00_00F0, 0x0000_000F, 0, 0, 0, 0];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KANDB k1,k2,k3");
+    assert_eq!(c.kregs[1], 0);
+    assert_eq!(c.flags & 0x8d5, 0x8d5, "KANDB 不改 EFLAGS");
+
+    // KADDB k1,k2,k3：8 位回绕，不写 CF。
+    let (c, _, s) = run_with(&[0xC5, 0xED, 0x4A, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xFF, 0x02, 0, 0, 0, 0];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KADDB k1,k2,k3");
+    assert_eq!(c.kregs[1], 1);
+    assert_eq!(c.flags & 0x8d5, 0x8d5, "KADDB 不改 EFLAGS");
+
+    // KNOTB k1,k2：8 位取反零扩展。
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x44, 0xCA, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xDEAD_00F0, 0, 0, 0, 0, 0];
+    });
+    halted(&s, "KNOTB k1,k2");
+    assert_eq!(c.kregs[1], 0x0F);
+
+    // KTESTB k2,k3：空集 → ZF=1 CF=0；KORTESTB 并集全 1 → ZF=0 CF=1。
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x99, 0xD3, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0x0F, 0xF0, 0, 0, 0, 0];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KTESTB k2,k3");
+    assert_eq!(c.flags & 0x41, 0x40, "KTESTB ZF=1 CF=0");
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x98, 0xD3, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0x0F, 0xF0, 0, 0, 0, 0];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KORTESTB k2,k3");
+    assert_eq!(c.flags & 0x41, 0x01, "KORTESTB ZF=0 CF=1");
+
+    // KSHIFTLB/KSHIFTRB：8 位边界与 imm≥8 归零。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x79, 0x32, 0xCA, 0x03, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xFF, 0, 0, 0, 0, 0];
+    });
+    halted(&s, "KSHIFTLB k1,k2,3");
+    assert_eq!(c.kregs[1], 0xF8);
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x79, 0x30, 0xCA, 0x08, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xFF, 0, 0, 0, 0, 0];
+    });
+    halted(&s, "KSHIFTRB k1,k2,8");
+    assert_eq!(c.kregs[1], 0);
+
+    // KMOVB k←k / GPR→k / k→GPR / mem→k / k→mem。
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x90, 0xCA, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xDEAD_00AB, 0, 0, 0, 0, 0];
+    });
+    halted(&s, "KMOVB k1,k2");
+    assert_eq!(c.kregs[1], 0xAB);
+
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x92, 0xC8, 0xF4], |c_, _| {
+        c_.regs[0] = 0xDEAD_BEEF_0000_00CD;
+    });
+    halted(&s, "KMOVB k1,eax");
+    assert_eq!(c.kregs[1], 0xCD);
+
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x93, 0xC3, 0xF4], |c_, _| {
+        c_.regs[0] = u64::MAX;
+        c_.kregs[3] = 0xFFFF_FFFF_FFFF_FF3C;
+    });
+    halted(&s, "KMOVB eax,k3");
+    assert_eq!(c.regs[0], 0x3C);
+
+    let data = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let (c, _, s) = run_with(&[0xC5, 0xF9, 0x90, 0x0E, 0xF4], |c_, m_| {
+        c_.regs[6] = 0x9000;
+        m_.write(0x9000, &data).unwrap();
+    });
+    halted(&s, "KMOVB k1,[rsi]");
+    assert_eq!(c.kregs[1], 0x11);
+
+    let (_, m, s) = run_with(&[0xC5, 0xF9, 0x91, 0x0E, 0xF4], |c_, m_| {
+        c_.regs[6] = 0x9000;
+        c_.kregs[1] = 0xDEAD_00EF;
+        m_.write(0x9000, &data).unwrap();
+    });
+    halted(&s, "KMOVB [rsi],k1");
+    assert_eq!(m.read_u32(0x9000).unwrap(), 0x4433_22EF);
+}
+
+#[test]
+fn vex_avx512_opmask_byte_illegal_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC5, 0xE8, 0x41, 0xCB, 0xF4], "KANDB L=0 真机 #UD"),
+        (vec![0xC5, 0xFD, 0x44, 0xCB, 0xF4], "KNOTB L=1 真机 #UD"),
+        (
+            vec![0xC4, 0xE1, 0x8B, 0x99, 0xCB, 0xF4],
+            "KTESTB pp=F3 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0xE1, 0x8F, 0x4A, 0xCB, 0xF4],
+            "KADDB pp=F2 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x78, 0x30, 0xCA, 0x03, 0xF4],
+            "KSHIFTRB pp=0 真机 #UD",
+        ),
+        (
+            vec![0xC5, 0xF1, 0x90, 0xCA, 0xF4],
+            "KMOVB vvvv≠1111b 真机 #UD",
+        ),
+        (
+            vec![0xC5, 0xF9, 0x91, 0xCA, 0xF4],
+            "KMOVB 0x91 mod=3 真机 #UD",
+        ),
+        (
+            vec![0xC5, 0xF9, 0x92, 0x0E, 0xF4],
+            "KMOVB 0x92 mod≠3 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0xC1, 0xED, 0x4A, 0xCB, 0xF4],
+            "KADDB VEX.B k8..15 未实现",
         ),
     ] {
         let (c, _, s) = run(&code);

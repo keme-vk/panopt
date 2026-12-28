@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.76.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.77.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,29 @@
 
 
 
+
+## [0.77.0] · 2026-12-28 · AVX-512BW 字节 opmask 形态族 + FVECT22 期望值表
+
+### 1. 指令与语义（ADR 0077）
+
+- 落地 **15 个规范字节形态**：三源逻辑/加 `KANDB(0x41)`/`KANDNB(0x42)`/`KORB(0x45)`/`KXORB(0x47)`/`KADDB(0x4A)`（map=0F、`L=1`、`pp=1(66)`、`W=0`、`vvvv=k2`、`ModRM.reg=k1(dst)`、`ModRM.rm=k3`，`c5 (0x85 | ((~k2&0xf)<<3)) op /r`）；单源/测试 `KNOTB(0x44)`/`KTESTB(0x99)`/`KORTESTB(0x98)`（map=0F、`L=0`、`pp=1`、`W=0`、`vvvv=1111b`，`c5 f9 op /r`）；移位 `KSHIFTLB(0x32)`/`KSHIFTRB(0x30)`（map=0F3A、`pp=1(0F)`、`L=0`、`W=0`、`vvvv=1111b` + imm8，`c4 e3 79 op /r imm8`，imm8 ≥ 8 → 0）；`KMOVB`（`0x90` KK/M2K、`0x91` K2M、`0x92` G2K、`0x93` K2G，`c5 f9 op /r`，GPR 形式用 32 位 GPR 编码只取/写低 8 位零扩展，内存形式单字节）。
+- 8 位结果零扩展；除 `KTESTB`/`KORTESTB` 外全族保持 EFLAGS。`KTESTB` 清空全部 ALU 位后 `ZF=(k1&k2)==0`、`CF=((~k1)&k2)==0`；`KORTESTB` 清空全部 ALU 位后 `ZF=(k1|k2)==0`、`CF=(k1|k2)==0xff`。`k0` 可读写；VEX.R/X/B 扩展（k8..15）及 L/pp/W/vvvv/map/mod 错配显式 Fault + `unsupported_opcodes` 留痕。
+- 真机核准修正 0.76.0 旧断言：`c4 e1 6d 41/4a` 与 `c4 e3 79 30` 分别是 `KANDB`/`KADDB`/`KSHIFTRB` 规范编码，过时负例替换为真正 #UD 形态（`c4 e1 8b 99 cb`、`c4 e1 8f 4a cb`、`c4 e3 78 30 ca 03`）。
+
+### 2. FVECT22 期望值表（`PANOPT-FVECT22`）
+
+- `differential/float_vectors_avx512_opmask_byte.py` → `float_vectors_avx512_opmask_byte.json`：**600 行**（15 形态 × 40 行），digest `0x2c10c9652c2e555d`，行格式 `op|width|dst|src|imm|kvals|gprs|mem|expect_k|expect_gpr|expect_mem|flags`；纯标准库离线工具。
+- 独立 Python 位运算语义模型：`--verify bad=0`；独立 `.s` 精确编码真机 runner（232 字节 state + 64 字节守卫页数据区）逐行核对 **600/600 bad 0**（k0..k7、rax/rbx/rcx/rdx、内存 8 字节与 EFLAGS）。
+
+### 3. 测试、差分与门禁
+
+- 复用并扩展 `exec_vex_kmov`/`exec_vex_kl`/`exec_vex_ka` 宽度矩阵；新增 `crates/panopt-cpu/tests/float_vectors_avx512_opmask_byte.rs` 4 条 + `opcode_coverage` 236→**238**（+2）；全量 debug / release 各 860→**868**。
+- 差分 case 133→**134**（`avx512_opmask_byte`：2515 字节代码、15 个输出块，`vzeroall` 收尾）+ d48 两条（`differential::` 95→**97**）；`cpu-diff --verbose` `cases:134 steps:3547 diffs:0 equal:true`；`--inject` `diffs:3341 equal:false`。
+- Unicorn 2.1.4 不支持 VEX K 字节形态 → 桥白名单 23→**24**（`skipped 24 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT22、ADR 0057..0077）。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.76.0→**0.77.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.76.0] · 2026-12-28 · AVX-512 opmask 加/交错/移位指令族 + FVECT21 期望值表
 

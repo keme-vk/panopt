@@ -126,6 +126,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.76.0：AVX-512 opmask 加/交错/移位族 → Unicorn 2.1.4 不支持 VEX K 算术；
         # 正确性由 PANOPT-FVECT21（576 行）+ 真机精确编码复核。
         "avx512_opmask_arith",
+        # 0.77.0：AVX-512BW 字节 opmask 形态族 → Unicorn 2.1.4 不支持 VEX K 字节形态；
+        # 正确性由 PANOPT-FVECT22（600 行）+ 真机精确编码复核。
+        "avx512_opmask_byte",
     }
 )
 REGS = [

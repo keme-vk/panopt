@@ -252,8 +252,8 @@ fn vex_kl_illegal_forms_fault_and_report() {
             vec![0xc4, 0xe1, 0x86, 0x41, 0xcb, 0xF4],
         ),
         (
-            "KAND W=0 pp=66 错配（#UD）",
-            vec![0xc4, 0xe1, 0x6d, 0x41, 0xcb, 0xF4],
+            "KTEST pp=F3 W=0（#UD）",
+            vec![0xc4, 0xe1, 0x8b, 0x99, 0xcb, 0xF4],
         ),
         (
             "KAND map=0F38（#UD）",
