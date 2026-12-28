@@ -146,14 +146,14 @@ jobs:
           # x87_fpu_subset / x87_fpu_cmp / avx_vex128_fp / avx_vex128_int / avx_vex128_convert /
           # avx_vex256_fp / fma3_ymm_packed / avx_vex_perm_ext / avx2_int_perm /
           # avx2_varshift / avx2_gather / avx2_maskmov / avx2_extend / avx2_intmul / avx2_minmax /
-          # avx512_fp_arith / avx512_fp_scalar_bcast / avx512_fp_mask_kmov 二十一个 case（白名单，stderr 打出 skipped），
+          # avx512_fp_arith / avx512_fp_scalar_bcast / avx512_fp_mask_kmov / avx512_opmask_logic 二十二个 case（白名单，stderr 打出 skipped），
           # 因此真后端差分仍是 110 case 全相等；
           # FMA3 的正确性由 FVECT3/FVECT4/FVECT8 表 + float_vectors_fma* 测试、x87 的正确性由 FVECT5
           # 5331 行表 + FVECT6 6483 行表（Python 独立复算 + 真机 x87 探针逐行一致）与
           # float_vectors_x87* 测试、AVX 的正确性由 FVECT7 期望值表 + float_vectors_avx 测试、
           # VEX 0F38/0F3A 的正确性由 FVECT9 期望值表 + float_vectors_avx_perm 测试、
-          # AVX2 洗牌/广播/混合、变量移位、gather、掩码加载/存储、窄到宽扩展搬移、整数乘加/水平减法/符号/绝对值/舍入乘法与有符号/无符号整数极值、EVEX/AVX-512 128/256 位打包浮点算术、EVEX 标量/广播与写掩码/归零/KMOV 由 FVECT10..FVECT19 表
-          # + 对应契约测试保证（ADR 0057..0074：FMA3 / x87 / AVX / AVX2 / EVEX 无 Unicorn 真后端）。
+          # AVX2 洗牌/广播/混合、变量移位、gather、掩码加载/存储、窄到宽扩展搬移、整数乘加/水平减法/符号/绝对值/舍入乘法与有符号/无符号整数极值、EVEX/AVX-512 128/256 位打包浮点算术、EVEX 标量/广播与写掩码/归零/KMOV、AVX-512 opmask 逻辑/测试指令族由 FVECT10..FVECT20 表
+          # + 对应契约测试保证（ADR 0057..0075：FMA3 / x87 / AVX / AVX2 / EVEX 无 Unicorn 真后端）。
           test -f ./unicorn.pfbt
           ! grep -q '^CASE vex_fma3_' ./unicorn.pfbt
           ! grep -q '^CASE x87_fpu_subset' ./unicorn.pfbt
@@ -172,7 +172,8 @@ jobs:
           ! grep -q '^CASE avx512_fp_arith' ./unicorn.pfbt
           ! grep -q '^CASE avx512_fp_scalar_bcast' ./unicorn.pfbt
           ! grep -q '^CASE avx512_fp_mask_kmov' ./unicorn.pfbt
-          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 21 unicorn-unsupported: avx2_extend, avx2_gather, avx2_int_perm, avx2_intmul, avx2_maskmov, avx2_minmax, avx2_varshift, avx512_fp_arith, avx512_fp_mask_kmov, avx512_fp_scalar_bcast, avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
+          ! grep -q '^CASE avx512_opmask_logic' ./unicorn.pfbt
+          python3 differential/unicorn_bridge.py --out /dev/null 2>&1 | grep -q 'skipped 22 unicorn-unsupported: avx2_extend, avx2_gather, avx2_int_perm, avx2_intmul, avx2_maskmov, avx2_minmax, avx2_varshift, avx512_fp_arith, avx512_fp_mask_kmov, avx512_fp_scalar_bcast, avx512_opmask_logic, avx_vex128_convert, avx_vex128_fp, avx_vex128_int, avx_vex256_fp, avx_vex_perm_ext, fma3_ymm_packed, vex_fma3_addsub, vex_fma3_packed, vex_fma3_scalar, x87_fpu_cmp, x87_fpu_subset'
           # 0.28.0：确认 17 个新 opcode case 都进入真后端差分报告（非摆设）。
           for c in leave_restores_rsp_rbp loop_thrice setcc_zf_materialize cmovcc_move \
                    xchg_reg movsxd_sign_extend bswap_rax imul_imm8 mul_ebx div_ebx \
@@ -1540,12 +1541,12 @@ jobs:
           PANOPT_BIN: ../target/release/panopt
           PANOPT_LIB: ../target/release/libpanopt_capi.so
         run: python3 -m unittest discover -s tests -v
-      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2 / 0.59.0 FVECT5 / 0.60.0 FVECT6 / 0.61.0 FVECT7 / 0.73.0 FVECT18 / 0.74.0 FVECT19，不重跑生成器）
+      - name: Gate 5e · 浮点期望值表契约（0.48.0 FVECT1 / 0.50–0.53 FVECT2 / 0.59.0 FVECT5 / 0.60.0 FVECT6 / 0.61.0 FVECT7 / 0.73.0 FVECT18 / 0.74.0 FVECT19 / 0.75.0 FVECT20，不重跑生成器）
         run: |
           python3 -m py_compile differential/float_vectors.py differential/float_vectors_ext.py \
             differential/float_vectors_x87.py differential/float_vectors_x87_cmp.py \
             differential/float_vectors_avx.py differential/float_vectors_avx512_fp_scalar_bcast.py \
-            differential/float_vectors_avx512_fp_mask.py
+            differential/float_vectors_avx512_fp_mask.py differential/float_vectors_avx512_opmask_logic.py
           python3 differential/float_vectors.py --verify differential/float_vectors.json
           python3 differential/float_vectors_ext.py --verify differential/float_vectors_ext.json
           python3 differential/float_vectors_x87.py --verify differential/float_vectors_x87.json
@@ -1553,9 +1554,11 @@ jobs:
           python3 differential/float_vectors_avx.py --verify differential/float_vectors_avx.json
           python3 differential/float_vectors_avx512_fp_scalar_bcast.py --verify differential/float_vectors_avx512_fp_scalar_bcast.json
           python3 differential/float_vectors_avx512_fp_mask.py --verify differential/float_vectors_avx512_fp_mask.json
+          python3 differential/float_vectors_avx512_opmask_logic.py --verify differential/float_vectors_avx512_opmask_logic.json
           cargo test -p panopt-cpu --test float_vectors --test float_vectors_ext \
             --test float_vectors_x87 --test float_vectors_x87_cmp --test float_vectors_avx \
-            --test float_vectors_avx512_fp_scalar_bcast --test float_vectors_avx512_fp_mask
+            --test float_vectors_avx512_fp_scalar_bcast --test float_vectors_avx512_fp_mask \
+            --test float_vectors_avx512_opmask_logic
       - name: Gate 5d · 10 个可运行示例
         working-directory: python
         env:

@@ -2403,6 +2403,11 @@ impl Cpu {
         if vex.map == 2 && vex.pp == 1 && (0x96..=0xbf).contains(&op2) {
             return self.exec_vex_fma3_parsed(vex, op2, c, mem, start);
         }
+        // 0.75.0：VEX map=0F 的 KAND/KANDN/KOR/KXOR/KNOT/KTEST/KORTEST
+        // 在 256 位分派之前截获（三源逻辑要求 L=1，单源/测试要求 L=0）。
+        if vex.map == 1 && matches!(op2, 0x41 | 0x42 | 0x44 | 0x45 | 0x47 | 0x98 | 0x99) {
+            return self.exec_vex_kl(vex, op2, c, start);
+        }
         self.exec_vex_avx(vex, op2, c, mem, start)
     }
 
@@ -2716,6 +2721,113 @@ impl Cpu {
                 Exec::Normal
             }
         }
+    }
+
+    /// 0.75.0 / WP3.7：AVX-512 opmask 逻辑/测试指令族
+    /// `KAND/KANDN/KOR/KXOR/KNOT/KTEST/KORTEST`（W/D/Q 16/32/64 位）。
+    ///
+    /// 真机精确编码标定（GNU as / objdump 与独立 mmap 探针，见 ADR 0075）：
+    /// - 三源逻辑 `0x41` KAND、`0x42` KANDN、`0x45` KOR、`0x47` KXOR：
+    ///   `VEX.vvvv` = 第一源 k3、`ModRM.reg` = 目的 k1、`ModRM.rm` = 第二源 k2；
+    ///   要求 `VEX.L=1`、`vvvv≤7`，`k1 = f(k3, k2)`，不写 EFLAGS。
+    /// - 单源/测试 `0x44` KNOT、`0x98` KORTEST、`0x99` KTEST：
+    ///   要求 `VEX.L=0`、`vvvv=1111b`（内部 0），`ModRM.reg` = k1、`ModRM.rm` = k2；
+    ///   `KNOT` 写 `k1 = ~k2`；`KTEST`/`KORTEST` 只写 EFLAGS 的 ZF/CF 而不写 k：
+    ///   `KTEST` 为 `ZF=(k1&k2)==0`、`CF=((~k1)&k2)==0`；
+    ///   `KORTEST` 为 `ZF=(k1|k2)==0`、`CF=(k1|k2)==mask`。
+    /// - 宽度矩阵 `(pp, W)`：`(0,false)→16(W)`、`(1,true)→32(D)`、`(0,true)→64(Q)`；
+    ///   写回 k 截断到宽度并零扩展，`k0` 恒 0（写入忽略）；源 k 与 GPR 不变。
+    /// - `R/X/B` 扩展（k8..15）、`mod≠3`、`L/pp/W` 错配、`map≠0F` 均真机 #UD → 显式 Fault
+    ///   + `unsupported_opcodes` 留痕。
+    fn exec_vex_kl(&mut self, vex: VexPrefix, op: u8, c: &mut Code<'_>, start: u64) -> Exec {
+        let _ = start;
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!("VEX K 逻辑/测试 {msg}"))
+        };
+        let ternary = matches!(op, 0x41 | 0x42 | 0x45 | 0x47);
+        if vex.l != ternary {
+            return reject(
+                self,
+                format!("op={op:02X} 需 L={}（#UD）", u8::from(ternary)),
+            );
+        }
+        if vex.r != 0 || vex.x != 0 || vex.b != 0 {
+            return reject(self, "VEX.R/X/B 扩展（k8..15）非法（#UD）".into());
+        }
+        let bits = match (vex.pp, vex.w) {
+            (0, false) => 16usize,
+            (1, true) => 32,
+            (0, true) => 64,
+            _ => {
+                return reject(
+                    self,
+                    format!("pp={} W={} 非法组合（#UD）", vex.pp, vex.w as u8),
+                )
+            }
+        };
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if ternary {
+            if vex.vvvv >= 8 {
+                return reject(self, "VEX.vvvv 第一源 k 寄存器越界（#UD）".into());
+            }
+        } else if vex.vvvv != 0 {
+            return reject(self, "需 VEX.vvvv=1111b（#UD）".into());
+        }
+        // Intel SDM 2.5.1.1 / 真机核准：k0 是可读写的普通 opmask 寄存器，仅在 EVEX
+        // 谓词位 aaa=0 时表示“不掩码”；KMOV/KAND/KNOT 等显式操作数可正常写 k0。
+        let modrm = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX K 逻辑/测试 ModRM 截断".into()),
+        };
+        if modrm & 0xc0 != 0xc0 {
+            return reject(self, "仅允许 mod=3 寄存器源（#UD）".into());
+        }
+        let dst = ((modrm >> 3) & 7) as usize;
+        let src = (modrm & 7) as usize;
+        let k1 = self.kregs[dst] & mask;
+        let k2 = self.kregs[src] & mask;
+        match op {
+            0x41 | 0x42 | 0x45 | 0x47 => {
+                let k3 = self.kregs[vex.vvvv as usize] & mask;
+                let out = match op {
+                    0x41 => k3 & k2,
+                    0x42 => (!k3) & k2 & mask,
+                    0x45 => k3 | k2,
+                    _ => k3 ^ k2,
+                };
+                self.kregs[dst] = out & mask;
+            }
+            0x44 => {
+                self.kregs[dst] = (!k2) & mask;
+            }
+            0x98 => {
+                // 真机：KORTEST 清空全部 ALU 状态位（OF/SF/PF/AF/ZF/CF）后按结果写 ZF/CF。
+                let u = k1 | k2;
+                self.flags &= !ALU_FLAGS;
+                if u == 0 {
+                    self.flags |= ZF;
+                }
+                if u == mask {
+                    self.flags |= CF;
+                }
+            }
+            _ => {
+                // 真机：KTEST 清空全部 ALU 状态位（OF/SF/PF/AF/ZF/CF）后按结果写 ZF/CF。
+                self.flags &= !ALU_FLAGS;
+                if (k1 & k2) == 0 {
+                    self.flags |= ZF;
+                }
+                if ((!k1) & k2 & mask) == 0 {
+                    self.flags |= CF;
+                }
+            }
+        }
+        Exec::Normal
     }
 
     /// 0.61.0：VEX 0F map 128 位子集。

@@ -120,6 +120,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.74.0：EVEX 写掩码 {k1..k7} / 归零 {z} + KMOVW/KMOVD/KMOVQ → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT19（2016 行）+ 真机精确编码复核。
         "avx512_fp_mask_kmov",
+        # 0.75.0：AVX-512 opmask 逻辑/测试指令族 → Unicorn 2.1.4 不支持 VEX K 逻辑；
+        # 正确性由 PANOPT-FVECT20（672 行）+ 真机精确编码复核。
+        "avx512_opmask_logic",
     }
 )
 REGS = [

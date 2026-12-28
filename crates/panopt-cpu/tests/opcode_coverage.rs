@@ -7003,3 +7003,66 @@ fn evex_avx512_fp_mask_kmov_illegal_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx512_opmask_logic_semantic_anchors() {
+    // KANDW k1,k3,k2（c5 ec 41 cb）：vvvv=2(k2)、dst=k1、rm=k3；
+    // 仅低 16 位按位与，高位清零，不写 EFLAGS。
+    let (c, _, s) = run_with(&[0xC5, 0xEC, 0x41, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [0, 0xFFFF, 0xFF00, 0x0FF0, 0, 0, 0, 0];
+    });
+    halted(&s, "KANDW k1,k2,k3");
+    assert!(c.unsupported_opcodes.is_empty());
+    assert_eq!(c.kregs[1], 0x0F00);
+    assert_eq!(c.kregs[2], 0xFF00);
+    assert_eq!(c.kregs[3], 0x0FF0);
+    assert_eq!(c.flags & 0x41, 0);
+
+    // KTESTQ k1,k3：ZF=(k1&k3)==0、CF=((~k1)&k3)==0，不写 k。
+    let (c, _, s) = run_with(&[0xC4, 0xE1, 0xF8, 0x99, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [0, 0x1111, 0, 0x2222, 0, 0, 0, 0];
+    });
+    halted(&s, "KTESTQ k1,k3");
+    assert_eq!(c.kregs[1], 0x1111, "KTESTQ 不写 k");
+    assert_eq!(c.flags & 0x41, 0x40, "ZF=1 CF=0");
+
+    // KORTESTQ k1,k3：并集全 1 → CF=1、ZF=0。
+    let (c, _, s) = run_with(&[0xC4, 0xE1, 0xF8, 0x98, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [
+            0,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0,
+            0x5555_5555_5555_5555,
+            0,
+            0,
+            0,
+            0,
+        ];
+    });
+    halted(&s, "KORTESTQ k1,k3");
+    assert_eq!(c.flags & 0x41, 0x01, "ZF=0 CF=1");
+}
+
+#[test]
+fn vex_avx512_opmask_logic_illegal_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC5, 0xE8, 0x41, 0xCB, 0xF4], "KANDW L=0 真机 #UD"),
+        (vec![0xC5, 0xFC, 0x44, 0xCB, 0xF4], "KNOTW L=1 真机 #UD"),
+        (
+            vec![0xC4, 0xE1, 0x87, 0x41, 0xCB, 0xF4],
+            "KAND pp=F2 真机 #UD",
+        ),
+        (vec![0xC5, 0xEC, 0x41, 0x0B, 0xF4], "KAND mod≠3 真机 #UD"),
+        (
+            vec![0xC4, 0xE1, 0x04, 0x41, 0xCB, 0xF4],
+            "KAND vvvv≥8 真机 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

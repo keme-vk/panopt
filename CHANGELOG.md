@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.74.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.75.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,28 @@
 
 
 
+
+## [0.75.0] · 2026-12-28 · AVX-512 opmask 逻辑/测试指令族 + FVECT20 期望值表
+
+### 1. 指令与语义（ADR 0075）
+
+- `exec_vex_kl` 覆盖 VEX map=0F 的 7 个 opmask 逻辑/测试 opcode：三源 `KAND(0x41)` / `KANDN(0x42)` / `KOR(0x45)` / `KXOR(0x47)`（`L=1`，`VEX.vvvv=k3`、`ModRM.reg=k1(dst)`、`ModRM.rm=k2`）；单源/测试 `KNOT(0x44)` / `KORTEST(0x98)` / `KTEST(0x99)`（`L=0`、`vvvv=1111b`）；W/D/Q 16/32/64 位宽度矩阵按 GNU as / 真机核准。逻辑结果截断到 nbits 并零扩展，不写 EFLAGS；`KTEST`: `ZF=(k1&k2)==0`、`CF=((~k1)&k2)==0`；`KORTEST`: `ZF=(k1|k2)==0`、`CF=(k1|k2)==mask`。
+- 真机核准 EFLAGS 细节：`KTEST`/`KORTEST` 清空全部 6 个 ALU 状态位（OF/SF/PF/AF/ZF/CF）后再写 ZF/CF，逻辑指令完全不改 EFLAGS；**`k0` 并非硬连线恒零**（Intel SDM 2.5.1.1：仅 EVEX 谓词位 `aaa=0` 表示「不掩码」，显式操作数可正常读写 `k0`），`exec_vex_kl` 与 FVECT20 / 差分 case 均覆盖 `k0` 读写。非法形态（L 错配、`pp/W` 错配、`map≠0F`、`vvvv≥8`、R/X/B 扩展、`mod≠3`）真机 #UD → 显式 Fault + `unsupported_opcodes` 留痕。
+
+### 2. FVECT20 期望值表（`PANOPT-FVECT20`）
+
+- `differential/float_vectors_avx512_opmask_logic.py` → `float_vectors_avx512_opmask_logic.json`：**672 行**（7 opcode × W/D/Q × 32 行），digest `0x23a3cb2af8073065`，行格式 `op|width|k1|k2|k3|kvals|expect|flags`（`k1/k2/k3` 含 k0，`kvals` 为 k0..k7 初值，`flags` 为 ZF/CF 位掩码 hex）；纯标准库离线工具。
+- 独立 Python 位运算语义模型：`--verify bad=0`；`--host-probe` 真机精确编码 runner 逐行核对 **672/672 bad 0**（预置 `0x202|0x8d5` 全部 ALU 状态位，核对逻辑指令保留、KTEST/KORTEST 清空全部 ALU 位与 64 字节守卫页数据不变）；前期编码/宽度/非法形态扫描 1881 项 bad=0。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_opmask_logic.rs` 4 条（schema/digest、672 行逐行驱动、非法 #UD 矩阵、宽度截断/`k0` 可读写/EFLAGS 边界）；`opcode_coverage` 232→**234**（+2）；全量 debug / release 各 844→**852**。
+- 差分 case 131→**132**（`avx512_opmask_logic`：3271 字节代码、21 个输出块覆盖 7 opcode × W/D/Q 的 k0..k4 + EFLAGS ALU 位，复用 `AVX2_INTMUL_DATA` 2048 字节数据区，逐字节对齐真机同编码汇编，首块 `KANDW` 目的取 `k0`，`vzeroall` 收尾）+ d48 两条（`differential::` 91→**93**）；`cpu-diff --verbose` `cases:132 steps:3035 diffs:0 equal:true`；`--inject` `cases:132 diffs:2773 equal:false`。
+- Unicorn 2.1.4 不支持 VEX K 逻辑 → 桥白名单 21→**22**（`skipped 22 unicorn-unsupported`），可运行 case 仍 110，`--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h 同步（FVECT10..FVECT20、ADR 0057..0075），Gate 5e 增加 FVECT20 契约校验。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.74.0→**0.75.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.74.0] · 2026-12-28 · EVEX 写掩码 {k1..k7} / 归零 {z} + KMOVW/KMOVD/KMOVQ + FVECT19 期望值表
 
