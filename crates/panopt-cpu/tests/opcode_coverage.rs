@@ -7066,3 +7066,83 @@ fn vex_avx512_opmask_logic_illegal_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn vex_avx512_opmask_arith_semantic_anchors() {
+    // KADDQ k1,k2,k3（c4 e1 ec 4a cb）：64 位加法，无进位、不写 EFLAGS。
+    let (c, _, s) = run_with(&[0xC4, 0xE1, 0xEC, 0x4A, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [
+            0,
+            0,
+            0x0001_0000_0000_0001,
+            0x0000_FFFF_FFFF_FFFF,
+            0,
+            0,
+            0,
+            0,
+        ];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KADDQ k1,k2,k3");
+    assert!(c.unsupported_opcodes.is_empty());
+    assert_eq!(c.kregs[1], 0x0002_0000_0000_0000);
+    assert_eq!(c.flags & 0x8d5, 0x8d5, "KADD 不改 EFLAGS");
+
+    // KUNPCKWD k1,k2,k3（c5 ec 4b cb）：k2 低 16 位在高半、k3 低 16 位在低半。
+    let (c, _, s) = run_with(&[0xC5, 0xEC, 0x4B, 0xCB, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0xDEAD_0004, 0xBEEF_0008, 0, 0, 0, 0];
+    });
+    halted(&s, "KUNPCKWD k1,k2,k3");
+    assert_eq!(c.kregs[1], 0x0004_0008);
+
+    // KSHIFTLD k1,k2,3（c4 e3 79 33 ca 03）：32 位左移并零扩展。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0x79, 0x33, 0xCA, 0x03, 0xF4], |c_, _| {
+        c_.kregs = [0, 0, 0x0000_0000_8000_0001, 0, 0, 0, 0, 0];
+        c_.flags = 0x8d5;
+    });
+    halted(&s, "KSHIFTLD k1,k2,3");
+    assert_eq!(c.kregs[1], 0x8, "32 位左移截断并零扩展");
+    assert_eq!(c.flags & 0x8d5, 0x8d5, "KSHIFT 不改 EFLAGS");
+
+    // KSHIFTRQ k1,k2,64（c4 e3 f9 31 ca 40）：imm ≥ 64 → 归零。
+    let (c, _, s) = run_with(&[0xC4, 0xE3, 0xF9, 0x31, 0xCA, 0x40, 0xF4], |c_, _| {
+        c_.kregs = [0, 0xFFFF, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0];
+    });
+    halted(&s, "KSHIFTRQ k1,k2,64");
+    assert_eq!(c.kregs[1], 0);
+}
+
+#[test]
+fn vex_avx512_opmask_arith_illegal_forms_are_reported() {
+    for (code, label) in [
+        (vec![0xC5, 0xE8, 0x4A, 0xCB, 0xF4], "KADD L=0 真机 #UD"),
+        (
+            vec![0xC4, 0xE1, 0xED, 0x4B, 0xCB, 0xF4],
+            "KUNPCK pp=66 W=1 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0xE1, 0x6D, 0x4A, 0xCB, 0xF4],
+            "KADD pp=66 W=0 超子集别名",
+        ),
+        (vec![0xC5, 0xEC, 0x4A, 0x0B, 0xF4], "KADD mod≠3 真机 #UD"),
+        (
+            vec![0xC4, 0xE3, 0xF8, 0x33, 0xCA, 0x03, 0xF4],
+            "KSHIFTL pp=0 真机 #UD",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x79, 0x30, 0xCA, 0x03, 0xF4],
+            "KSHIFTR W=0 8 位超子集别名",
+        ),
+        (
+            vec![0xC4, 0xE3, 0x71, 0x33, 0xCA, 0x03, 0xF4],
+            "KSHIFTL vvvv≠1111b 真机 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

@@ -2408,6 +2408,12 @@ impl Cpu {
         if vex.map == 1 && matches!(op2, 0x41 | 0x42 | 0x44 | 0x45 | 0x47 | 0x98 | 0x99) {
             return self.exec_vex_kl(vex, op2, c, start);
         }
+        // 0.76.0：VEX map=0F 的 KADD/KUNPCK 与 map=0F3A 的 KSHIFTL/KSHIFTR。
+        if (vex.map == 1 && matches!(op2, 0x4a | 0x4b))
+            || (vex.map == 3 && matches!(op2, 0x30..=0x33))
+        {
+            return self.exec_vex_ka(vex, op2, c, start);
+        }
         self.exec_vex_avx(vex, op2, c, mem, start)
     }
 
@@ -2736,7 +2742,8 @@ impl Cpu {
     ///   `KTEST` 为 `ZF=(k1&k2)==0`、`CF=((~k1)&k2)==0`；
     ///   `KORTEST` 为 `ZF=(k1|k2)==0`、`CF=(k1|k2)==mask`。
     /// - 宽度矩阵 `(pp, W)`：`(0,false)→16(W)`、`(1,true)→32(D)`、`(0,true)→64(Q)`；
-    ///   写回 k 截断到宽度并零扩展，`k0` 恒 0（写入忽略）；源 k 与 GPR 不变。
+    ///   写回 k 截断到宽度并零扩展，`k0` 为可读写的普通 opmask 寄存器（0.75.0 真机核准）；
+    ///   源 k 与 GPR 不变。
     /// - `R/X/B` 扩展（k8..15）、`mod≠3`、`L/pp/W` 错配、`map≠0F` 均真机 #UD → 显式 Fault
     ///   + `unsupported_opcodes` 留痕。
     fn exec_vex_kl(&mut self, vex: VexPrefix, op: u8, c: &mut Code<'_>, start: u64) -> Exec {
@@ -2826,6 +2833,114 @@ impl Cpu {
                     self.flags |= CF;
                 }
             }
+        }
+        Exec::Normal
+    }
+
+    /// 0.76.0 / WP3.7：VEX K 加/交错/移位指令族（KADD / KUNPCK / KSHIFTL / KSHIFTR）。
+    ///
+    /// 编码（GNU as / AMD EPYC 9K65 真机核准，见 ADR 0076）：
+    /// - `KADD(0x4A)` / `KUNPCK(0x4B)`：map=0F、`L=1`、`VEX.vvvv=k2`（第一源，内部取反编码）、
+    ///   `ModRM.reg=k1(dst)`、`ModRM.rm=k3`；宽度矩阵 `(pp, W)`：
+    ///   - KADD: `(0,0)→16(W)`、`(1,1)→32(D)`、`(0,1)→64(Q)`；`(1,0)` 为真机 16 位别名（拒绝）；
+    ///   - KUNPCK: `(1,0)→8→16(BW)`、`(0,0)→16→32(WD)`、`(0,1)→32→64(DQ)`；`(1,1)` 真机 #UD。
+    ///
+    ///     KADD 为 `(k2+k3) & mask` 无进位；KUNPCK 为 `(k2 & hm) << half | (k3 & hm)`（k2 在高半）。
+    /// - `KSHIFTR(0x30/0x31)` / `KSHIFTL(0x32/0x33)`：map=0F3A、`pp=1(0F)`、`L=0`、
+    ///   `VEX.vvvv` 编码 1111b（内部 0）、`ModRM.reg=k1(dst)`、`ModRM.rm=k2` + imm8；
+    ///   - W: `0x30/0x32` 且 `W=1`（16 位）；D: `0x31/0x33` 且 `W=0`（32 位）；
+    ///     Q: `0x31/0x33` 且 `W=1`（64 位）；`0x30/0x32` 且 `W=0` 为真机 8 位别名（拒绝）。
+    ///   - imm8 ≥ 位宽 → 0；结果截断到宽度并零扩展。
+    /// - 全族不写 EFLAGS，`k0` 可读写的普通 opmask 寄存器；非法/超子集形态显式 Fault +
+    ///   `unsupported_opcodes` 留痕（超子集不宣称 #UD）。
+    fn exec_vex_ka(&mut self, vex: VexPrefix, op: u8, c: &mut Code<'_>, start: u64) -> Exec {
+        let _ = start;
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!("VEX K 加/交错/移位 {msg}"))
+        };
+        if vex.r != 0 || vex.x != 0 || vex.b != 0 {
+            return reject(self, "VEX.R/X/B 扩展（k8..15）非法（#UD）".into());
+        }
+        let modrm = match c.u8() {
+            Some(v) => v,
+            None => return Exec::Fault("VEX K 加/交错/移位 ModRM 截断".into()),
+        };
+        if modrm & 0xc0 != 0xc0 {
+            return reject(self, "仅允许 mod=3 寄存器源（#UD）".into());
+        }
+        let dst = ((modrm >> 3) & 7) as usize;
+        let src = (modrm & 7) as usize;
+        if vex.map == 1 {
+            if !vex.l {
+                return reject(self, format!("op={op:02X} 需 L=1（#UD）"));
+            }
+            if vex.vvvv >= 8 {
+                return reject(self, "VEX.vvvv 第一源 k 寄存器越界（#UD）".into());
+            }
+            let (bits, interleave) = match (op, vex.pp, vex.w) {
+                (0x4a, 0, false) => (16usize, false),
+                (0x4a, 1, true) => (32, false),
+                (0x4a, 0, true) => (64, false),
+                (0x4b, 1, false) => (16, true),
+                (0x4b, 0, false) => (32, true),
+                (0x4b, 0, true) => (64, true),
+                _ => {
+                    return reject(
+                        self,
+                        format!(
+                            "op={op:02X} pp={} W={} 非法/超子集形态",
+                            vex.pp, vex.w as u8
+                        ),
+                    )
+                }
+            };
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            let a = self.kregs[vex.vvvv as usize] & mask;
+            let b = self.kregs[src] & mask;
+            self.kregs[dst] = if interleave {
+                let half = bits / 2;
+                let hm = (1u64 << half) - 1;
+                ((a & hm) << half) | (b & hm)
+            } else {
+                a.wrapping_add(b) & mask
+            };
+        } else {
+            if vex.l || vex.pp != 1 || vex.vvvv != 0 {
+                return reject(self, format!("op={op:02X} 需 L=0 pp=1 vvvv=1111b（#UD）"));
+            }
+            let bits = match (op, vex.w) {
+                (0x30 | 0x32, true) => 16usize,
+                (0x31 | 0x33, false) => 32,
+                (0x31 | 0x33, true) => 64,
+                _ => {
+                    return reject(
+                        self,
+                        format!("op={op:02X} W={} 非法/超子集形态（8 位别名）", vex.w as u8),
+                    )
+                }
+            };
+            let imm = match c.u8() {
+                Some(v) => v,
+                None => return Exec::Fault("VEX K 移位 imm8 截断".into()),
+            };
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            let a = self.kregs[src] & mask;
+            self.kregs[dst] = if imm as usize >= bits {
+                0
+            } else if matches!(op, 0x32 | 0x33) {
+                (a << imm) & mask
+            } else {
+                a >> imm
+            };
         }
         Exec::Normal
     }

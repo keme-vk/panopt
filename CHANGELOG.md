@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.75.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.76.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,28 @@
 
 
 
+
+## [0.76.0] · 2026-12-28 · AVX-512 opmask 加/交错/移位指令族 + FVECT21 期望值表
+
+### 1. 指令与语义（ADR 0076）
+
+- `exec_vex_ka` 覆盖 12 个规范形态：`KADD(0x4A)` W/D/Q、`KUNPCK(0x4B)` BW/WD/DQ（VEX map=0F，`L=1`，`vvvv=k2`，`ModRM.reg=k1(dst)`，`ModRM.rm=k3`），`KSHIFTR(0x30/0x31)` / `KSHIFTL(0x32/0x33)` W/D/Q（VEX map=0F3A，`pp=1`，`L=0`，`vvvv=1111b`，`ModRM.reg=k1(dst)`，`ModRM.rm=k2` + imm8）。
+- `KADD` 模 nbits 加法；`KUNPCK` 高半取 `k2` 低 half、低半取 `k3` 低 half；`KSHIFT` 移位量 ≥ 位宽归零。全族截断到 nbits 并零扩展，**不写 EFLAGS**（预置全 ALU 状态位逐行核对保持），`k0` 可读写。真机核准编码：`KADD` 16/32/64 = `(pp,W)=(0,0)/(1,1)/(0,1)`；`KUNPCK` BW/WD/DQ = `(1,0)/(0,0)/(0,1)`；`KSHIFT` W 须 `W=1`（`W=0` 是 8 位超子集别名，拒绝），D/Q 为 `0x31/0x33` 且 `W=0/1`。非法/超子集形态显式 Fault + `unsupported_opcodes` 留痕（超子集不宣称 #UD）。
+
+### 2. FVECT21 期望值表（`PANOPT-FVECT21`）
+
+- `differential/float_vectors_avx512_opmask_arith.py` → `float_vectors_avx512_opmask_arith.json`：**576 行**（12 形态 × 48 行），digest `0xb0c39dab2ae86f32`，行格式 `op|width|k1|k2|k3|imm|kvals|expect|flags`；纯标准库离线工具。
+- 独立 Python 位运算语义模型：`--verify bad=0`；`--host-probe` 真机精确编码 runner 逐行核对 **576/576 bad 0**（预置 `0x202|0x8d5` 全部 ALU 状态位，核对全族保持、k0..k7 与 64 字节守卫页数据不变）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_opmask_arith.rs` 4 条（schema/digest、576 行逐行驱动、非法 #UD 矩阵、宽度边界/`k0` 可读写/EFLAGS 保持）；`opcode_coverage` 234→**236**（+2）；全量 debug / release 各 852→**860**。
+- 差分 case 132→**133**（`avx512_opmask_arith`：1994 字节代码、12 个输出块覆盖 12 规范形态的 k0..k4 + EFLAGS ALU 位，复用 `AVX2_INTMUL_DATA` 2048 字节数据区，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 93→**95**）。
+- Unicorn 2.1.4 不支持 VEX K 算术 → 桥白名单 22→**23**（`skipped 23 unicorn-unsupported`），可运行 case 仍 110；CI Gate 3h 同步（FVECT10..FVECT21、ADR 0057..0076），Gate 5e 增加 FVECT21 契约校验。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.75.0→**0.76.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.75.0] · 2026-12-28 · AVX-512 opmask 逻辑/测试指令族 + FVECT20 期望值表
 
