@@ -84,6 +84,38 @@ impl VexPrefix {
     }
 }
 
+/// 0.72.0 / WP3.7：解析后的 EVEX 前缀（`62 P0 P1 P2`）。
+///
+/// 字段按 Intel SDM §2.3.5：P0 = `[R X B R' mmmmm]`（R/X/B/R' 为反转位，
+/// 0 = 寄存器/寻址扩展；mmmmm=1 表示 0F map）；P1 = `[W vvvv 1 pp]`（vvvv
+/// 已反转成常规寄存器号 0..15）；P2 = `[z L'L b V' aaa]`。
+/// 本版最小子集只接受 P0=0xF1（无扩展）、L'L=0/1、z=0、b=0、V'=1、aaa=0。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvexPrefix {
+    pub p0: u8,
+    pub r: u8,
+    pub x: u8,
+    pub b: u8,
+    pub r_prime: u8,
+    pub map: u8,
+    pub p1_bit2: bool,
+    pub vvvv: u8,
+    pub w: bool,
+    pub pp: u8,
+    pub z: bool,
+    pub ll: u8,
+    pub bcast: bool,
+    pub vp: bool,
+    pub aaa: u8,
+}
+
+impl EvexPrefix {
+    /// 与 `VexPrefix::rex()` 相同，把反转的 R/X/B 转成 legacy REX 低三位。
+    pub(crate) fn rex(self) -> u8 {
+        ((self.r ^ 1) << 2) | ((self.x ^ 1) << 1) | (self.b ^ 1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Ok,
@@ -2060,6 +2092,182 @@ impl Cpu {
             },
             op2,
         ))
+    }
+
+    /// 0.72.0 / WP3.7：解析 EVEX 4 字节前缀（`62 P0 P1 P2` + opcode）。
+    /// 截断 → Fault；其余合法性由 `exec_evex` 统一判定并留痕 `unsupported_opcodes`。
+    fn parse_evex(c: &mut Code<'_>) -> Result<(EvexPrefix, u8), Exec> {
+        let p0 = match c.u8() {
+            Some(v) => v,
+            None => return Err(Exec::Fault("EVEX P0 截断".into())),
+        };
+        let p1 = match c.u8() {
+            Some(v) => v,
+            None => return Err(Exec::Fault("EVEX P1 截断".into())),
+        };
+        let p2 = match c.u8() {
+            Some(v) => v,
+            None => return Err(Exec::Fault("EVEX P2 截断".into())),
+        };
+        let op2 = match c.u8() {
+            Some(v) => v,
+            None => return Err(Exec::Fault("EVEX 后缺 opcode".into())),
+        };
+        Ok((
+            EvexPrefix {
+                p0,
+                r: (p0 >> 7) & 1,
+                x: (p0 >> 6) & 1,
+                b: (p0 >> 5) & 1,
+                r_prime: (p0 >> 4) & 1,
+                map: p0 & 0x0f,
+                p1_bit2: p1 & 0x04 != 0,
+                vvvv: (!p1 >> 3) & 0xf,
+                w: p1 & 0x80 != 0,
+                pp: p1 & 0x3,
+                z: p2 & 0x80 != 0,
+                ll: (p2 >> 5) & 0x3,
+                bcast: p2 & 0x10 != 0,
+                vp: p2 & 0x08 != 0,
+                aaa: p2 & 0x7,
+            },
+            op2,
+        ))
+    }
+
+    /// 0.72.0 / WP3.7：EVEX 前缀 + AVX-512 128/256 位打包浮点算术最小子集。
+    ///
+    /// 真机标定（AMD EPYC 9K65，详见 ADR 0072）：
+    /// - 接受的 12 个形态（map=0F，P0=0xF1，P1 bit2=1，V'=1，z=0，b=0，aaa=0，
+    ///   L'L=00/01）：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
+    ///   `pp=1,W=1`（PD，64 位 lane）；
+    /// - 真机 #UD：`pp/W` 错配、`P1 bit2=0`、`L'L=11`、`z=1 且 aaa=0`、`map≠0F`；
+    /// - 真机合法但超出本子集（同样显式 Fault + `unsupported_opcodes` 留痕，不宣称
+    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`L'L=10`（512 位 ZMM）、`aaa≠0`（写掩码）、
+    ///   `b=1`（广播）、`V'=0`、`pp=2/3`（标量 SS/SD）；
+    /// - 语义复用 `fp_lane` / `fp_minmax_lane`；`L=0` 清目的 YMM 高半，双源不改写，
+    ///   不写 EFLAGS。
+    fn exec_evex(&mut self, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
+        let (evex, op2) = match Self::parse_evex(c) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            Exec::Fault(msg)
+        };
+        if !evex.p1_bit2 {
+            return reject(self, "EVEX P1 bit2=0 非法（#UD）".into());
+        }
+        if evex.map != 1 {
+            return reject(self, format!("EVEX map={} 非 0F（#UD / 未实现）", evex.map));
+        }
+        if evex.ll == 3 {
+            return reject(self, "EVEX L'L=11 保留形态（#UD）".into());
+        }
+        if evex.z && evex.aaa == 0 {
+            return reject(self, "EVEX z=1 且 aaa=0 非法（#UD）".into());
+        }
+        if evex.p0 != 0xF1 {
+            return reject(
+                self,
+                format!("EVEX 寄存器/寻址扩展 P0={:02X} 未实现", evex.p0),
+            );
+        }
+        if evex.ll == 2 {
+            return reject(self, "EVEX L'L=10（512 位 ZMM）未实现".into());
+        }
+        if evex.aaa != 0 || evex.z || evex.bcast || !evex.vp {
+            return reject(
+                self,
+                format!(
+                    "EVEX 写掩码/归零/广播/V' 未实现（aaa={} z={} b={} V'={}）",
+                    evex.aaa, evex.z as u8, evex.bcast as u8, evex.vp as u8
+                ),
+            );
+        }
+        let (kind, is_max) = match op2 {
+            0x58 => (0u8, false),
+            0x5c => (1, false),
+            0x59 => (2, false),
+            0x5e => (3, false),
+            0x5d => (0, false),
+            0x5f => (0, true),
+            _ => return reject(self, format!("EVEX 0F {op2:02X} 未实现")),
+        };
+        let bits = if evex.pp == 0 && !evex.w {
+            32u8
+        } else if evex.pp == 1 && evex.w {
+            64u8
+        } else {
+            return reject(
+                self,
+                format!(
+                    "EVEX 0F {op2:02X} pp={} W={} 非 PS/PD 组合（#UD 或标量未实现）",
+                    evex.pp, evex.w as u8
+                ),
+            );
+        };
+        self.exec_evex_packed_fp_arith(evex, op2, c, mem, start, bits, kind, is_max)
+    }
+
+    /// 0.72.0：EVEX.128/256 打包浮点算术核心（ADD/SUB/MUL/DIV/MIN/MAX × PS/PD）。
+    #[allow(clippy::too_many_arguments)]
+    fn exec_evex_packed_fp_arith(
+        &mut self,
+        evex: EvexPrefix,
+        op2: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+        bits: u8,
+        kind: u8,
+        is_max: bool,
+    ) -> Exec {
+        let (reg, rm) = match self.modrm(c, evex.rex()) {
+            Some(v) => v,
+            None => return Exec::Fault("EVEX 打包浮点 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let rhs = if evex.ll == 0 {
+            match self.read_xmm(mem, &rm, rip_next) {
+                Ok(v) => (v, 0u128),
+                Err(e) => return Exec::Fault(e),
+            }
+        } else {
+            match self.read_ymm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            }
+        };
+        let vv = evex.vvvv as usize;
+        let lhs = (self.xmm[vv], if evex.ll == 0 { 0 } else { self.ymm_hi[vv] });
+        let mask = Self::xmm_lane_mask(bits as u32);
+        let lanes = if bits == 32 { 4 } else { 2 };
+        let mut halves = [0u128; 2];
+        for (h, hslot) in halves.iter_mut().enumerate().take(evex.ll as usize + 1) {
+            let la = if h == 0 { lhs.0 } else { lhs.1 };
+            let rb = if h == 0 { rhs.0 } else { rhs.1 };
+            let mut out = 0u128;
+            for lane in 0..lanes {
+                let shift = lane * bits as usize;
+                let a = ((la >> shift) & mask) as u64;
+                let b = ((rb >> shift) & mask) as u64;
+                let r = if op2 == 0x5d || op2 == 0x5f {
+                    Self::fp_minmax_lane(bits, a, b, is_max)
+                } else {
+                    match Self::fp_lane(bits, kind, a, b) {
+                        Ok(v) => v,
+                        Err(e) => return Exec::Fault(e),
+                    }
+                };
+                out |= (r as u128) << shift;
+            }
+            *hslot = out;
+        }
+        self.xmm[reg as usize] = halves[0];
+        self.ymm_hi[reg as usize] = if evex.ll == 0 { 0 } else { halves[1] };
+        Exec::Normal
     }
 
     /// 0.61.0 / 0.62.0 / 0.63.0 / WP3.7：VEX 前缀统一入口（`C5`/`C4`）。
@@ -8256,6 +8464,14 @@ impl Cpu {
                     return Exec::Fault("VEX 前不得有 REX/66/F2/F3（#UD）".into());
                 }
                 self.exec_vex(op, c, mem, start)
+            }
+
+            // ---- 0.72.0 / WP3.7：EVEX 前缀（AVX-512 128/256 位打包浮点算术）----
+            0x62 => {
+                if rex != 0 || opsize16 || rep != 0 {
+                    return Exec::Fault("EVEX 前不得有 REX/66/F2/F3（#UD）".into());
+                }
+                self.exec_evex(c, mem, start)
             }
 
             _ => {

@@ -6686,3 +6686,143 @@ fn vex_avx2_minmax_unsupported_forms_are_reported() {
         );
     }
 }
+
+#[test]
+fn evex_avx512_fp_arith_semantic_anchors() {
+    // EVEX.128/256 map=0F，P0=F1、vvvv=1、V'=1、z=b=aaa=0；
+    // PS：pp=0,W=0；PD：pp=1,W=1。
+    let case = |code: &[u8], a: u128, b: u128| {
+        let (c, _, s) = run_with(code, |c_, _| {
+            c_.xmm[1] = a;
+            c_.xmm[2] = b;
+        });
+        halted(&s, "EVEX 打包浮点算术");
+        assert!(c.unsupported_opcodes.is_empty());
+        (c.xmm[0], c.ymm_hi[0])
+    };
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let two_d = 2.0f64.to_bits() as u128;
+
+    // 1) VADDPS xmm0, xmm1, xmm2（62 f1 74 08 58 c2）：1+2=3，L=0 清高半。
+    assert_eq!(
+        case(
+            &[0x62, 0xF1, 0x74, 0x08, 0x58, 0xC2, 0xF4],
+            one | (one << 32),
+            two | (two << 32)
+        ),
+        (
+            3.0f32.to_bits() as u128 | ((3.0f32.to_bits() as u128) << 32),
+            0
+        )
+    );
+    // 2) VSUBPS ymm（62 f1 74 28 5c c2）：3-1=2，256 位四 lane。
+    let (lo, hi) = case(
+        &[0x62, 0xF1, 0x74, 0x28, 0x5C, 0xC2, 0xF4],
+        (3.0f32.to_bits() as u128) | ((3.0f32.to_bits() as u128) << 32),
+        one | (one << 32),
+    );
+    assert_eq!(
+        lo,
+        2.0f32.to_bits() as u128 | ((2.0f32.to_bits() as u128) << 32)
+    );
+    assert_eq!(hi, 0);
+
+    // 3) VMULPD ymm0, ymm1, ymm2（62 f1 f5 28 59 c2）：双精度 2×3=6，高 128 位保留。
+    let (lo, hi) = case(
+        &[0x62, 0xF1, 0xF5, 0x28, 0x59, 0xC2, 0xF4],
+        two_d | (two_d << 64),
+        (3.0f64.to_bits() as u128) | ((4.0f64.to_bits() as u128) << 64),
+    );
+    assert_eq!(
+        lo,
+        (6.0f64.to_bits() as u128) | ((8.0f64.to_bits() as u128) << 64)
+    );
+    assert_eq!(hi, 0);
+
+    // 4) VDIVPS xmm（62 f1 74 08 5e c2）：6/2=3。
+    assert_eq!(
+        case(
+            &[0x62, 0xF1, 0x74, 0x08, 0x5E, 0xC2, 0xF4],
+            6.0f32.to_bits() as u128,
+            two | (two << 32) | (two << 64) | (two << 96)
+        )
+        .0,
+        3.0f32.to_bits() as u128
+    );
+
+    // 5) VMINPS xmm（62 f1 74 08 5d c2）：NaN 作为源2 原样返回（不 quiet）。
+    let snan = 0x7F80_0001u128;
+    assert_eq!(
+        case(&[0x62, 0xF1, 0x74, 0x08, 0x5D, 0xC2, 0xF4], one, snan).0,
+        snan
+    );
+    // 6) VMAXPD ymm（62 f1 f5 28 5f c2）：双精度极值，+0 与 -0 返回源2。
+    let (lo, _) = case(
+        &[0x62, 0xF1, 0xF5, 0x28, 0x5F, 0xC2, 0xF4],
+        0u128,
+        0x8000_0000_0000_0000u128,
+    );
+    assert_eq!(lo, 0x8000_0000_0000_0000u128);
+}
+
+#[test]
+fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF1, 0xF4, 0x08, 0x58, 0xC2, 0xF4],
+            "pp=0 W=1 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x75, 0x08, 0x5F, 0xC2, 0xF4],
+            "pp=1 W=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x70, 0x08, 0x58, 0xC2, 0xF4],
+            "P1 bit2=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x68, 0x58, 0xC2, 0xF4],
+            "L'L=11 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x88, 0x58, 0xC2, 0xF4],
+            "z=1 aaa=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x48, 0x58, 0xC2, 0xF4],
+            "L'L=10 512 位未实现",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x09, 0x58, 0xC2, 0xF4],
+            "aaa=1 写掩码未实现",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x18, 0x58, 0xC2, 0xF4],
+            "b=1 广播未实现",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x00, 0x58, 0xC2, 0xF4],
+            "V'=0 未实现",
+        ),
+        (
+            vec![0x62, 0xE1, 0x74, 0x08, 0x58, 0xC2, 0xF4],
+            "P0≠F1 扩展未实现",
+        ),
+        (
+            vec![0x62, 0xF2, 0x74, 0x08, 0x58, 0xC2, 0xF4],
+            "map=0F38 未实现",
+        ),
+        (
+            vec![0x62, 0xF1, 0x7E, 0x08, 0x58, 0xC2, 0xF4],
+            "pp=2 标量未实现",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}

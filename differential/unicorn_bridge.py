@@ -111,6 +111,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.71.0：AVX2/SSE4.1 有符号/无符号整数极值 → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT16（384 行）+ 真机精确编码复核。
         "avx2_minmax",
+        # 0.72.0：EVEX/AVX-512 128/256 位打包浮点算术 → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT17（576 行）+ 真机精确编码复核。
+        "avx512_fp_arith",
     }
 )
 REGS = [
