@@ -105,6 +105,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.69.0：AVX2 窄到宽符号/零扩展搬移 → Unicorn 2.1.4 不支持；
         # 正确性由 PANOPT-FVECT14（576 行）+ 真机精确编码复核。
         "avx2_extend",
+        # 0.70.0：AVX2 整数乘加/水平减法/符号/绝对值/舍入乘法 → Unicorn 2.1.4 不支持；
+        # 正确性由 PANOPT-FVECT15（624 行）+ 真机精确编码复核。
+        "avx2_intmul",
     }
 )
 REGS = [

@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.69.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.70.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,29 @@
 
 
 
+
+## [0.70.0] · 2026-12-28 · AVX2 整数乘加/水平减法/符号/绝对值/舍入乘法 + FVECT15 期望值表
+
+### 1. 指令（13 opcode × L=0/1 = 26 个形态，ADR 0070）
+
+- `exec_vex_0f38` 扩展 `(1, 0x04..=0x0b | 0x1c..=0x1e | 0x28 | 0x40)` 进入 `exec_vex_avx2_intmul`，复用 `self.modrm` + `self.op_addr` 解码寄存器/内存源（disp8/disp32/RIP 相对内存源与 XMM/YMM 寄存器源）；`pp≠66` 与单源 `VEX.vvvv≠0` 显式 Fault + `unsupported_opcodes` 留痕。
+- 双源第一源 `VEX.vvvv`、第二源 `ModRM.rm`；单源 `VEX.vvvv=0`、唯一源 `ModRM.rm`。覆盖 `VPMADDUBSW`(04)、`VPHSUBW`(05)、`VPHSUBD`(06)、`VPHSUBSW`(07)、`VPSIGNB`(08)、`VPSIGNW`(09)、`VPSIGND`(0A)、`VPMULHRSW`(0B)、`VPABSB`(1C)、`VPABSW`(1D)、`VPABSD`(1E)、`VPMULDQ`(28)、`VPMULLD`(40)。`VEX.W` 忽略；`L=0` 写 XMM 并清 YMM 高半；源向量与内存源不变；不写 EFLAGS。
+- 真机精确编码标定纠正四处误区：`VPHSUBSW` 输入为 16 位有符号字相邻水平差（非 8 位字节，GCC intrinsics `_mm256_hsub_epi16`/`_mm256_hsubs_epi16` 交叉确认）；`VPMULHRSW` 舍入常量 `0x4000` 且结果取低 16 位**不饱和**；`VPABS*` 最低负值回绕为自身；`VPMULDQ` 仅取偶数 32 位 lane 有符号相乘到 64 位。
+
+### 2. FVECT15 期望值表（`PANOPT-FVECT15`）
+
+- `differential/float_vectors_avx2_intmul.py` → `float_vectors_avx2_intmul.json`：**624 行**（26 形态 × 24 行，12 寄存器源 + 12 内存源），digest `0x2c27a1e0c4ce2fb7`，行格式 `op|l|kind|reg|src|mem|expect|flags`（`src`/`mem`/`expect` 为 256 位小端整数 hex，`flags` 恒 `-`）；纯标准库离线工具。
+- 独立 Python 逐 lane 语义模型生成；`--verify` 通过；`--host-probe` 真机独立 `.s` 精确编码 runner 逐行核对 **624/624 bad 0**（`PROT_NONE` 守卫页紧邻 64 字节数据区，断言源向量、内存源与 EFLAGS 不变、L=0 YMM 高半清零）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx2_intmul.rs` 4 条（624 行逐行驱动 + 非法形态 Fault + 报表 + 边界 disp/目的别名）；`opcode_coverage.rs` +2 条（222→**224**，同步修正旧负例中被本版占用的 `0x08`/`0x06`，改用 `0x2B`/`0x0f2b`）；全量 debug / release 各 804→**812**。
+- 差分 case 126→**127**（`avx2_intmul` + `AVX2_INTMUL_DATA` 2048 字节、1496 字节代码、52 个输出块覆盖 13 opcode × L=0/1 × 寄存器/内存源，逐字节对齐真机同编码汇编，`vzeroall` 收尾）+ d48 两条（`differential::` 81→**83**）；`cpu-diff --verbose` `cases:127 steps:1874 diffs:0 equal:true`；`--inject` `cases:127 diffs:1332 equal:false`。
+- Unicorn 2.1.4 不支持 AVX2 整数乘加族 → 桥白名单 16→**17**（`skipped 17 unicorn-unsupported`），可运行 case 仍 110，`--foreign` `110/110` 语义档相等、严格档 3990 全 KnownNoise；CI Gate 3h 同步更新（FVECT10..FVECT15、ADR 0057..0070）。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.69.0→**0.70.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.69.0] · 2026-12-25 · AVX2 窄到宽符号/零扩展搬移 + FVECT14 期望值表
 

@@ -2497,7 +2497,8 @@ impl Cpu {
     /// VBROADCASTSS/SD/F128（18/19/1A）、AVX2 VPERMD（36）、
     /// VPBROADCASTD/Q（58/59）、VBROADCASTI128（5A）、VPBROADCASTB/W（78/79）、
     /// AVX2 变量移位 VPSRLVD/Q（45）、VPSRAVD（46）、VPSLLVD/Q（47）、
-    /// AVX2 窄到宽符号/零扩展搬移 VPMOVSX/VPMOVZX（20..25/30..35）、
+    /// AVX2 整数乘加/水平减法/符号/绝对值/舍入乘法 VPMADDUBSW/VPHSUB*/VPSIGN*/VPABS*/VPMULHRSW/VPMULDQ/VPMULLD
+    /// （04..0B/1C..1E/28/40）、窄到宽符号/零扩展搬移 VPMOVSX/VPMOVZX（20..25/30..35）、
     /// 掩码加载/存储 VPMASKMOVD/Q（8C）、VMASKMOVPS/PD load/store（2C/2D/2E/2F）、
     /// AVX2 gather VPGATHER*/VGATHER*（90/92）；其余未实现。
     fn exec_vex_0f38(
@@ -2510,6 +2511,9 @@ impl Cpu {
         start: u64,
     ) -> Exec {
         match (vex.pp, op) {
+            (1, 0x04..=0x0b | 0x1c..=0x1e | 0x28 | 0x40) => {
+                self.exec_vex_avx2_intmul(vex, op, c, rex, mem, start)
+            }
             (1, 0x20..=0x25 | 0x30..=0x35) => {
                 self.exec_vex_avx2_extend(vex, op, c, rex, mem, start)
             }
@@ -3218,6 +3222,216 @@ impl Cpu {
         }
         self.xmm[reg as usize] = out_lo;
         self.ymm_hi[reg as usize] = out_hi;
+        Exec::Normal
+    }
+
+    /// 0.70.0：AVX2 整数乘加 / 水平减法 / 符号 / 绝对值 / 舍入乘法与长乘法。
+    ///
+    /// 真机精确编码标定（见 ADR 0070 / PANOPT-FVECT15）：
+    /// - VEX.128/256，map=2（0F38）、pp=66、W 忽略、无 imm8；
+    /// - 双源 10 个：04 VPMADDUBSW、05 VPHSUBW、06 VPHSUBD、07 VPHSUBSW、
+    ///   08 VPSIGNB、09 VPSIGNW、0A VPSIGND、0B VPMULHRSW、28 VPMULDQ、40 VPMULLD；
+    ///   第一源取 `VEX.vvvv`，第二源取 ModRM.rm（寄存器或内存）；
+    /// - 单源 3 个：1C VPABSB、1D VPABSW、1E VPABSD；源取 ModRM.rm，
+    ///   `VEX.vvvv≠0` 在真机 #UD → 显式 Fault + `unsupported_opcodes`；
+    /// - pp≠66 在真机 #UD；W=0/1 语义等价；L=0 写 XMM 并清零 YMM 高半；
+    ///   源向量与内存源均不被修改，不写 EFLAGS。
+    fn exec_vex_avx2_intmul(
+        &mut self,
+        vex: VexPrefix,
+        op: u8,
+        c: &mut Code<'_>,
+        rex: u8,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op as u16);
+            Exec::Fault(format!(
+                "VEX 0F38 pp={} W={} L={} op={op:02X} 整数乘加/符号/绝对值形态未实现",
+                vex.pp_name(),
+                vex.w as u8,
+                vex.l as u8
+            ))
+        };
+        let unary = matches!(op, 0x1c..=0x1e);
+        if vex.pp != 1 || (unary && self.vex_vvvv != 0) {
+            return reject(self);
+        }
+        let (reg, rm) = match self.modrm(c, rex) {
+            Some(v) => v,
+            None => return Exec::Fault("VEX AVX2 整数乘加 ModRM 截断".into()),
+        };
+        let dst_bits = if vex.l { 256usize } else { 128usize };
+        let src_bytes = dst_bits / 8;
+        let mask = |bits: u32| -> u128 { (1u128 << bits) - 1 };
+        let sext = |v: u128, bits: u32| -> i128 {
+            let x = (v & mask(bits)) as i128;
+            if x & (1i128 << (bits - 1)) != 0 {
+                x - (1i128 << bits)
+            } else {
+                x
+            }
+        };
+        let sat_s = |v: i128, bits: u32| -> i128 {
+            let lo = -(1i128 << (bits - 1));
+            let hi = (1i128 << (bits - 1)) - 1;
+            v.max(lo).min(hi)
+        };
+        let get_lane = |v: &[u8; 32], idx: usize, bits: usize| -> u128 {
+            let off = idx * (bits / 8);
+            let mut w = 0u128;
+            for b in 0..(bits / 8) {
+                w |= (v[off + b] as u128) << (8 * b);
+            }
+            w
+        };
+        let put_lane = |out: &mut [u8; 32], idx: usize, bits: usize, val: u128| {
+            let off = idx * (bits / 8);
+            for b in 0..(bits / 8) {
+                out[off + b] = (val >> (8 * b)) as u8;
+            }
+        };
+        let mut a = [0u8; 32];
+        if !unary {
+            let vv = self.vex_vvvv as usize;
+            a[..16].copy_from_slice(&self.xmm[vv].to_le_bytes());
+            if vex.l {
+                a[16..].copy_from_slice(&self.ymm_hi[vv].to_le_bytes());
+            }
+        }
+        let mut b = [0u8; 32];
+        match rm {
+            Operand::Reg(i) => {
+                b[..16].copy_from_slice(&self.xmm[i as usize].to_le_bytes());
+                if vex.l {
+                    b[16..].copy_from_slice(&self.ymm_hi[i as usize].to_le_bytes());
+                }
+            }
+            _ => match self.op_addr(&rm, start.wrapping_add(c.p as u64)) {
+                Some(addr) => {
+                    if let Err(e) = mem.read(addr, &mut b[..src_bytes]) {
+                        return Exec::Fault(format!("VEX AVX2 整数乘加内存读取失败: {e}"));
+                    }
+                }
+                None => return reject(self),
+            },
+        }
+        let mut out = [0u8; 32];
+        match op {
+            0x04 => {
+                // VPMADDUBSW：第一源无符号字节 × 第二源有符号字节，两两相加后饱和有符号 16 位
+                let n = dst_bits / 16;
+                for i in 0..n {
+                    let mut p = 0i128;
+                    for j in 0..2 {
+                        let av = get_lane(&a, 2 * i + j, 8) as i128;
+                        let bv = sext(get_lane(&b, 2 * i + j, 8), 8);
+                        p += av * bv;
+                    }
+                    put_lane(&mut out, i, 16, (sat_s(p, 16) as u128) & mask(16));
+                }
+            }
+            0x05..=0x07 => {
+                // VPHSUBW/VPHSUBD 回绕；VPHSUBSW 饱和有符号 16 位；
+                // 每 128 位半：SRC1 的相邻水平差放低半，SRC2 的放高半
+                let in_bits = if op == 0x06 { 32usize } else { 16usize };
+                let out_bits = in_bits;
+                let halves = if vex.l { 2usize } else { 1usize };
+                let per_half = (128 / in_bits) / 2;
+                let total_out = 128 / out_bits;
+                for h in 0..halves {
+                    let in_base = h * (128 / in_bits);
+                    let out_base = h * total_out;
+                    for i in 0..per_half {
+                        let pa = sext(get_lane(&a, in_base + 2 * i, in_bits), in_bits as u32)
+                            - sext(get_lane(&a, in_base + 2 * i + 1, in_bits), in_bits as u32);
+                        let pb = sext(get_lane(&b, in_base + 2 * i, in_bits), in_bits as u32)
+                            - sext(get_lane(&b, in_base + 2 * i + 1, in_bits), in_bits as u32);
+                        let conv = |p: i128| -> u128 {
+                            if op == 0x07 {
+                                (sat_s(p, out_bits as u32) as u128) & mask(out_bits as u32)
+                            } else {
+                                (p as u128) & mask(out_bits as u32)
+                            }
+                        };
+                        put_lane(&mut out, out_base + i, out_bits, conv(pa));
+                        put_lane(&mut out, out_base + per_half + i, out_bits, conv(pb));
+                    }
+                }
+            }
+            0x08..=0x0a => {
+                // VPSIGNB/W/D：第二源符号决定第一源取原值 / 取负 / 清零
+                let bits = match op {
+                    0x08 => 8usize,
+                    0x09 => 16,
+                    _ => 32,
+                };
+                let n = dst_bits / bits;
+                for i in 0..n {
+                    let av = get_lane(&a, i, bits);
+                    let bv = sext(get_lane(&b, i, bits), bits as u32);
+                    let r = if bv < 0 {
+                        (0i128 - av as i128) as u128 & mask(bits as u32)
+                    } else if bv > 0 {
+                        av
+                    } else {
+                        0
+                    };
+                    put_lane(&mut out, i, bits, r);
+                }
+            }
+            0x0b => {
+                // VPMULHRSW：有符号 16 位相乘，加 0x4000 后算术右移 15 位，取低 16 位（不饱和）
+                let n = dst_bits / 16;
+                for i in 0..n {
+                    let av = sext(get_lane(&a, i, 16), 16);
+                    let bv = sext(get_lane(&b, i, 16), 16);
+                    let r = (((av * bv + 0x4000) >> 15) as u128) & mask(16);
+                    put_lane(&mut out, i, 16, r);
+                }
+            }
+            0x1c..=0x1e => {
+                // VPABSB/W/D：唯一源取有符号绝对值，最低值 0x80/0x8000/0x80000000 回绕为自身
+                let bits = match op {
+                    0x1c => 8usize,
+                    0x1d => 16,
+                    _ => 32,
+                };
+                let n = dst_bits / bits;
+                for i in 0..n {
+                    let av = sext(get_lane(&b, i, bits), bits as u32);
+                    put_lane(&mut out, i, bits, av.unsigned_abs() & mask(bits as u32));
+                }
+            }
+            0x28 => {
+                // VPMULDQ：偶数 32 位 lane 有符号相乘 → 64 位结果
+                let n = dst_bits / 64;
+                for i in 0..n {
+                    let av = sext(get_lane(&a, 2 * i, 32), 32);
+                    let bv = sext(get_lane(&b, 2 * i, 32), 32);
+                    put_lane(&mut out, i, 64, ((av * bv) as u128) & mask(64));
+                }
+            }
+            0x40 => {
+                // VPMULLD：32 位无符号相乘取低 32 位
+                let n = dst_bits / 32;
+                for i in 0..n {
+                    let av = get_lane(&a, i, 32);
+                    let bv = get_lane(&b, i, 32);
+                    put_lane(&mut out, i, 32, (av * bv) & mask(32));
+                }
+            }
+            _ => return reject(self),
+        }
+        let mut lo = 0u128;
+        let mut hi = 0u128;
+        for i in 0..16 {
+            lo |= (out[i] as u128) << (8 * i);
+            hi |= (out[16 + i] as u128) << (8 * i);
+        }
+        self.xmm[reg as usize] = lo;
+        self.ymm_hi[reg as usize] = hi;
         Exec::Normal
     }
 

@@ -4642,12 +4642,12 @@ fn vex_fma3_rejects_unsupported_vex_forms() {
     let (c, _, s) = run(&code);
     assert!(matches!(s, Step::Fault(_)), "标量 FMA3 + L=1 必须 Fault");
     assert!(c.unsupported_opcodes.contains(&0x0f99), "未实现 VEX 进报表");
-    // 非 FMA 的 0F38 opcode（未实现的 VEX.0F38 0x08 = VPERMILPS 家族）→ Fault + 报表
-    let code = [0xC4, 0xE2, 0x69, 0x08, 0xC1, 0xF4];
+    // 非 FMA 的 0F38 opcode（未实现的 VEX.0F38 0x2B；0.70.0 起 0x08 已由 VPSIGNB 实现）→ Fault + 报表
+    let code = [0xC4, 0xE2, 0x69, 0x2B, 0xC1, 0xF4];
     let (c, _, s) = run(&code);
-    assert!(matches!(s, Step::Fault(_)), "VEX 0F38 0x08 未实现");
+    assert!(matches!(s, Step::Fault(_)), "VEX 0F38 0x2B 未实现");
     assert!(
-        c.unsupported_opcodes.contains(&0x0f08),
+        c.unsupported_opcodes.contains(&0x0f2b),
         "未实现 0F38 VEX 进报表"
     );
     // 非 FMA 的 0F map：C4 E1 69 58 C1 = VADDPS（0.61.0 AVX 子集要执行，不再 Fault）；
@@ -5915,8 +5915,8 @@ fn vex_0f38_0f3a_perm_ext_unsupported_forms_are_reported() {
             "VEXTRACTF128 vvvv!=0",
         ),
         (
-            vec![0xC4, 0xE2, 0x79, 0x06, 0xC1, 0x00, 0xF4],
-            "VPERM2F128 L=0",
+            vec![0xC4, 0xE2, 0x79, 0x2B, 0xC1, 0x00, 0xF4],
+            "0F38 2B 未实现 L=0",
         ),
         (vec![0xC4, 0xE2, 0x79, 0x19, 0x07, 0xF4], "VBROADCASTSD L=0"),
         (
@@ -6450,6 +6450,130 @@ fn vex_avx2_extend_unsupported_forms_are_reported() {
         (
             vec![0xC4, 0xE2, 0x71, 0x33, 0x06, 0xF4],
             "VPMOVZXWD vvvv=1 L=0",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn vex_avx2_intmul_semantic_anchors() {
+    // 0.70.0：AVX2 整数乘加/水平减法/符号/绝对值/舍入乘法语义锚点（完整 624 行见 FVECT15 / ADR 0070）。
+    let m = |m: &mut GuestMemory| {
+        let raw: [u8; 16] = [
+            0xFF, 0x7F, 0x00, 0x80, 0x05, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        m.write(0x9000, &raw).unwrap();
+    };
+
+    // 1) vpmaddubsw ymm0, ymm1, ymm2（c4 e2 75 04 c2）：128×(-128)×2 饱和到 0x8000 ×16。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x04, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x8080_8080_8080_8080_8080_8080_8080_8080u128;
+        c_.ymm_hi[1] = 0x8080_8080_8080_8080_8080_8080_8080_8080u128;
+        c_.xmm[2] = 0x8080_8080_8080_8080_8080_8080_8080_8080u128;
+        c_.ymm_hi[2] = 0x8080_8080_8080_8080_8080_8080_8080_8080u128;
+    });
+    halted(&s, "VPMADDUBSW ymm");
+    assert_eq!(c.xmm[0], 0x8000_8000_8000_8000_8000_8000_8000_8000u128);
+    assert_eq!(c.ymm_hi[0], 0x8000_8000_8000_8000_8000_8000_8000_8000u128);
+
+    // 2) vphsubsw xmm0, xmm1, [rsi]（c4 e2 71 07 06）：相邻 16 位水平差并饱和。
+    // a = [-32768, 32767, 3, 1, ...] → [-65535→8000, 2, 0, 0]
+    // b = [32767, -32768, 5, 2, ...] → [65535→7FFF, 3, 0, 0]
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x07, 0x06, 0xF4], |c_, m_| {
+        m(m_);
+        c_.xmm[1] = 0x0001_0003_7FFF_8000u128;
+        c_.xmm[0] = u128::MAX;
+        c_.ymm_hi[0] = u128::MAX;
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPHSUBSW xmm");
+    assert_eq!(c.xmm[0], 0x0000_0000_0003_7FFF_0000_0000_0002_8000u128);
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.flags, 0x202);
+
+    // 3) vpsignd xmm0, xmm1, xmm2（c4 e2 71 0a c2）：第二源符号决定取负 / 原值。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x0A, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0xFFFF_FFFF_0000_0007u128;
+        c_.xmm[2] = 0x8000_0000_0000_0001u128;
+    });
+    halted(&s, "VPSIGND xmm");
+    assert_eq!(c.xmm[0], 0x0000_0001_0000_0007u128);
+
+    // 4) vpmulhrsw ymm0, ymm1, ymm2（c4 e2 75 0b c2）：(-32768)^2 四舍五入后 0x8000（回绕，不饱和）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x0B, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x8000_8000_8000_8000_8000_8000_8000_8000u128;
+        c_.ymm_hi[1] = 0x8000_8000_8000_8000_8000_8000_8000_8000u128;
+        c_.xmm[2] = 0x8000_8000_8000_8000_8000_8000_8000_8000u128;
+        c_.ymm_hi[2] = 0x8000_8000_8000_8000_8000_8000_8000_8000u128;
+    });
+    halted(&s, "VPMULHRSW ymm");
+    assert_eq!(c.xmm[0], 0x8000_8000_8000_8000_8000_8000_8000_8000u128);
+    assert_eq!(c.ymm_hi[0], 0x8000_8000_8000_8000_8000_8000_8000_8000u128);
+
+    // 5) vpabsb ymm0, ymm2（c4 e2 7d 1c c2）：-1 → 1，-128 → 0x80（回绕）。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x7D, 0x1C, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[2] = u128::MAX;
+        c_.ymm_hi[2] = 0x8080_8080_8080_8080_8080_8080_8080_8080u128;
+    });
+    halted(&s, "VPABSB ymm");
+    assert_eq!(c.xmm[0], 0x0101_0101_0101_0101_0101_0101_0101_0101u128);
+    assert_eq!(c.ymm_hi[0], 0x8080_8080_8080_8080_8080_8080_8080_8080u128);
+
+    // 6) vpmuldq ymm0, ymm1, ymm2（c4 e2 75 28 c2）：偶数 32 位 lane 有符号相乘 → 64 位。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x75, 0x28, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x0000_0000_0000_0003_0000_0000_FFFF_FFFFu128;
+        c_.xmm[2] = 0x0000_0000_0000_0005_0000_0000_8000_0000u128;
+    });
+    halted(&s, "VPMULDQ ymm");
+    assert_eq!(c.xmm[0], 0x0000_0000_0000_000F_0000_0000_8000_0000u128);
+    assert_eq!(c.ymm_hi[0], 0);
+
+    // 7) vpmulld xmm0, xmm1, [rsi]（c4 e2 71 40 06）：32 位无符号乘取低 32 位。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0x71, 0x40, 0x06, 0xF4], |c_, m_| {
+        m_.write(
+            0x9000,
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 0, 0, 0, 0x80, 3, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        c_.xmm[1] = 0x0000_0002_0000_0002_0000_0002_0000_0002u128;
+        c_.flags = 0x202;
+    });
+    halted(&s, "VPMULLD xmm");
+    assert_eq!(c.xmm[0], 0x0000_0006_0000_0000_0000_0004_FFFF_FFFEu128);
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.flags, 0x202);
+
+    // 8) VEX.W 忽略：W=1（c4 e2 fd 1c c2）与 W=0 语义相同。
+    let (c, _, s) = run_with(&[0xC4, 0xE2, 0xFD, 0x1C, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[2] = u128::MAX;
+    });
+    halted(&s, "VPABSB W=1");
+    assert_eq!(c.xmm[0], 0x0101_0101_0101_0101_0101_0101_0101_0101u128);
+    assert!(c.unsupported_opcodes.is_empty());
+}
+
+#[test]
+fn vex_avx2_intmul_unsupported_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0xC4, 0xE2, 0x70, 0x04, 0x06, 0xF4],
+            "VPMADDUBSW pp=none",
+        ),
+        (vec![0xC4, 0xE2, 0x72, 0x40, 0x06, 0xF4], "VPMULLD pp=F3"),
+        (vec![0xC4, 0xE2, 0x73, 0x1C, 0x06, 0xF4], "VPABSB pp=F2"),
+        (vec![0xC4, 0xE2, 0x71, 0x1C, 0x06, 0xF4], "VPABSB vvvv=1"),
+        (
+            vec![0xC4, 0xE2, 0x75, 0x1E, 0x06, 0xF4],
+            "VPABSD vvvv=1 L=1",
         ),
     ] {
         let (c, _, s) = run(&code);
