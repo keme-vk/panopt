@@ -43,3 +43,11 @@
 
 - **WP3.7 整体仍未达成**：EVEX 整数/洗牌/转换（map=0F38/0F3A）、EVEX `VSQRT*`（`0x51`）、EVEX `{er}/{sae}` 舍入/异常语义与 x87 超越函数/控制指令均未实现；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
 - 零外部 crate、零 `unsafe_code`、确定性、fail-closed、无 MXCSR 建模（固定 RNE / DAZ=0 / FTZ=0）、无异常向量/IDT 建模、M3 3/8、AC-11 ⚠️ 均延续；无新增已发布缺陷，REG 仍 16 条。
+
+## 5. 门禁实测补记（2026-12-29）
+
+- `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 零告警；debug / release 各 **892 passed / 0 failed / 0 ignored**（47 suites），`opcode_coverage` **244**、`differential::` **103**、`float_vectors_avx512_ext_regs` **4**；25 张 FVECT 表 `--verify` 全通过；Python Gate 5d 19 条契约 + 10 示例通过。
+- `panopt version` = `panopt 0.80.0 · PANOPT/百眼`；`release --verify --manifest release/PANOPT-REL1.json` → `ok:true golden_digest=0x34c07b816b4d3943 samples=12 abi_version=0x000100`。
+- `cpu-diff --verbose` → `cases:137 steps:4315 diffs:0 equal:true`；`--inject` → `cases:137 steps:4315 diffs:5096 equal:false`；`--emit-foreign` → 137 `CASE ` 行。
+- Unicorn 离线桥写出 `110 cases, 1059400 bytes`（`skipped 27 unicorn-unsupported`）；语义档 `--foreign` → `cases:110 steps:884 diffs:0 equal:true`；严格档 `--classify` → `total=3990 known_noise=3990 needs_review=0 accepted=true`。
+- 首次 CI run `52446205440`：8/10 job success，`发布构建与 golden 回放（macos-latest）` 排队约 15m 后 cancelled、`三平台发布清单交叉核对` skipped；PAT 无 `actions:write`，定向 rerun 返回 403，故以本补记提交触发新 run 复核 macOS runner 终态。
