@@ -359,12 +359,12 @@ fn avx512_fp_scalar_bcast_illegal_and_out_of_scope_forms_fault_and_record() {
             evex(0xF1, scalar_p1, 0x98, 0x58, 0x06, None),
         ),
         (
-            "标量 L'L=10 512 位合法超子集（0.78.0 打包已实现）",
-            evex(0xF1, scalar_p1, 0x48, 0x58, 0x06, None),
+            "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
+            evex(0xF1, scalar_p1, 0xC8, 0x58, 0x06, None),
         ),
         (
-            "aaa=1 标量 L'L=01 合法超子集",
-            evex(0xF1, scalar_p1, 0x29, 0x58, 0x06, None),
+            "aaa=1 标量 L'L=01 且 b=1 内存源真机 #UD",
+            evex(0xF1, scalar_p1, 0x39, 0x58, 0x06, None),
         ),
         (
             "标量 b=1 内存源 #UD",
@@ -375,8 +375,8 @@ fn avx512_fp_scalar_bcast_illegal_and_out_of_scope_forms_fault_and_record() {
             evex(0xF1, scalar_p1, 0x18, 0x58, 0xC2, None),
         ),
         (
-            "标量 L'L=01 合法超子集",
-            evex(0xF1, scalar_p1, 0x28, 0x58, 0x06, None),
+            "标量 L'L=01 且 z=1 aaa=0 真机 #UD",
+            evex(0xF1, scalar_p1, 0x88, 0x58, 0x06, None),
         ),
         ("V'=0", evex(0xF1, base_p1, 0x00, 0x58, 0x06, None)),
         (

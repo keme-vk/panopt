@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.78.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.79.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,29 @@
 
 
 
+
+## [0.79.0] · 2026-12-29 · EVEX.256/512 标量 SS/SD（L'L=01/10）+ FVECT24 期望值表
+
+### 1. 指令与语义（ADR 0079）
+
+- `exec_evex` 移除 `scalar && evex.ll != 0` 拒绝，落地 **24 个 EVEX.256/512 标量形态**：6 opcode（`VADD 58`/`VSUB 5C`/`VMUL 59`/`VDIV 5E`/`VMIN 5D`/`VMAX 5F`）× SS（`pp=2,W=0`，32 位）/ SD（`pp=3,W=1`，64 位）× `L'L=01/10`；连同 0.73.0 的 `L'L=00` 共 36 个 EVEX 标量形态。
+- 精确编码 `62 F1 (0x76|0xF7) p2 op modrm`，`p2=(z<<7)|(ll<<5)|(1<<3)|aaa`；真机核准：仅低 32/64 位受 `k[aaa]` bit0 合并/归零控制，XMM[127:bits] 恒取自第一源（EVEX.vvvv），ZMM[511:128] 清零、EFLAGS 保持；源与内存不改写。
+- 真机 #UD：`pp/W` 错配、`z=1 且 aaa=0`、标量 `b=1` 内存源等；真机合法但超出本子集（`P0≠0xF1`、`V'=0`、标量 `b=1` 寄存器源）显式 Fault + `unsupported_opcodes` 留痕，不宣称 #UD。
+
+### 2. FVECT24 期望值表（`PANOPT-FVECT24`）
+
+- `differential/float_vectors_avx512_scalar_512.py` → `.json`：**600 行**（24 形态 × 25 行），digest `0xc9a299d322ed81b3`，行格式 `op|ll|kind|dst|reg|src|mem|aaa|kmask|z|expect|flags`；纯标准库离线工具。
+- 独立 Python 精确有理数语义模型（复用 FVECT23 `Fraction` + IEEE-754 RNE `ref_lane`）：`--verify bad=0`；`--host-probe` 真机精确编码 runner 逐行核对 **600/600 bad 0**（328 字节 state + 64 字节守卫页数据区）。
+
+### 3. 测试、差分与门禁
+
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_scalar_512.rs` 4 条 + `opcode_coverage` 240→**242**（+2），同步替换 0.72.0/0.73.0/0.78.0 旧「标量 L'L=01/10 合法超子集」负例为真正 #UD；全量 debug / release 各 876→**884**。
+- 差分 case 135→**136**（`avx512_scalar_512`：2351 字节代码、24 个输出块覆盖 6 opcode × SS/SD × L'L=01/10 × 寄存器/内存源与写掩码/归零，`vzeroall` 收尾）+ d48 两条（`differential::` 99→**101**）；`cpu-diff --verbose` `cases:136 steps:4059 diffs:0 equal:true`；`--inject` `diffs:4359 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 25→**26**（`skipped 26 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT24、ADR 0057..0079）。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.78.0→**0.79.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.78.0] · 2026-12-29 · EVEX.512（512 位 ZMM）打包浮点算术 + FVECT23 期望值表
 

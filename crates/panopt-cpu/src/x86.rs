@@ -2193,7 +2193,7 @@ impl Cpu {
         ))
     }
 
-    /// 0.72.0 / 0.73.0 / 0.74.0 / 0.78.0 / WP3.7：EVEX 前缀 + AVX-512 128/256/512 位浮点算术子集。
+    /// 0.72.0 / 0.73.0 / 0.74.0 / 0.78.0 / 0.79.0 / WP3.7：EVEX 前缀 + AVX-512 128/256/512 位浮点算术子集。
     ///
     /// 真机标定（AMD EPYC 9K65，详见 ADR 0072 / 0073）：
     /// - 0.72.0 打包：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
@@ -2206,11 +2206,12 @@ impl Cpu {
     /// - 真机 #UD：`pp/W` 错配（含标量 pp=2/3 且 b=1）、`P1 bit2=0`、`L'L=11`、
     ///   `z=1 且 aaa=0`、`map≠0F`、EVEX 前叠加 REX/66/F2/F3；
     /// - 0.78.0：`L'L=10`（512 位 ZMM）打包 PS/PD 已实现（含写掩码/归零/广播
-    ///   `{1to16}`/`{1to8}`，见 ADR 0078 / FVECT23）；`pp=2/3`（标量 SS/SD）在
-    ///   `L'L=10` 真机合法但超出本子集，仍显式 Fault + `unsupported_opcodes` 留痕；
+    ///   `{1to16}`/`{1to8}`，见 ADR 0078 / FVECT23）；
+    /// - 0.79.0：标量 SS/SD（`pp=2/3`）扩展到 `L'L=01/10`（256/512 位向量长度），
+    ///   真机核准：低 32/64 位按 `k[aaa]` bit0 合并/归零，XMM[127:bits] 取自第一源，
+    ///   ZMM[511:128] 清零、EFLAGS 保持（见 ADR 0079 / FVECT24）；
     /// - 真机合法但超出本子集（同样显式 Fault + `unsupported_opcodes` 留痕，不宣称
-    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`aaa≠0` 且 `L'L=10` 标量、`V'=0`、
-    ///   `pp=2/3` 且 `L'L≠0`（256/512 位标量）；
+    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`V'=0`、标量 `b=1` 寄存器源（真机忽略 b 位）；
     /// - 语义复用 `fp_lane` / `fp_minmax_lane`；双源不改写，不写 EFLAGS。
     fn exec_evex(&mut self, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
         let (evex, op2) = match Self::parse_evex(c) {
@@ -2275,12 +2276,6 @@ impl Cpu {
                 )
             }
         };
-        if scalar && evex.ll != 0 {
-            return reject(
-                self,
-                format!("EVEX 标量 L'L={:02b}（256/512 位）超出本子集", evex.ll),
-            );
-        }
         self.exec_evex_fp_arith(evex, op2, c, mem, start, bits, kind, is_max, scalar)
     }
 

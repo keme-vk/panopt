@@ -11,7 +11,7 @@
 - **寄存器与标志**：ZMM[i] = `xmm[i] || ymm_hi[i] || zmm_hi256[i][0] || zmm_hi256[i][1]`（小端四半）。真机核准：**`VZEROUPPER` 清 ZMM[511:128]（保留 XMM）**；**EVEX.128/256 写目的同步清 ZMM[511:256]**；EVEX.512 写满四半。全族保持 EFLAGS，源向量与内存源不改写，k0..k7 不改写。
 - **`VMOVDQU64` 搬移**（`0x6F` 加载 / `0x7F` 存储，仅 `pp=2,W=1`，`P1=0xFE`）：用于 512 位寄存器/内存搬运；加载按 64 位 lane 的 k 位合并/归零并清更高位，存储仅写 enabled lane 的 8 字节（读改写，禁用 lane 内存不变）；`pp/W` 错配、`b=1`、`存储 z=1 且 aaa≠0`、`0x7F` 存储目的为寄存器在真机 #UD。
 - **真机 #UD**：`pp/W` 错配、`P1 bit2=0`、`L'L=11`、`z=1 且 aaa=0`、`map≠0F`、EVEX 前叠加 REX/66/F2/F3、标量 `pp=2/3` 且 `b=1` 内存源。
-- **真机合法但超出本子集**（同样显式 `Fault` + `unsupported_opcodes` 留痕，**不宣称 #UD**）：`P0≠0xF1`（xmm16..31/ymm16..31/zmm16..31）、`V'=0`、标量 `pp=2/3` 且 `L'L≠0`（含 256/512 位标量）、EVEX 整数/洗牌/转换/map≠0F 形态。
+- **真机合法但超出本子集**（同样显式 `Fault` + `unsupported_opcodes` 留痕，**不宣称 #UD**）：`P0≠0xF1`（xmm16..31/ymm16..31/zmm16..31）、`V'=0`、标量 `pp=2/3` 且 `L'L=01/10` 已在 0.79.0 实现（ADR 0079）、EVEX 整数/洗牌/转换/map≠0F 形态。
 
 ## 2. 真机黑盒标定（AMD EPYC 9K65，AVX-512F/VL/BW/DQ）
 
@@ -45,5 +45,5 @@ vmovdqu64 ZMMWORD PTR [rsi],zmm0        62 f1 fe 48 7f 06
 
 ## 5. 边界与结论
 
-- **WP3.7 整体仍未达成**：EVEX 标量 `L=1`（256/512 位标量）、EVEX 扩展寄存器 xmm16..31/ymm16..31/zmm16..31、EVEX 整数/洗牌/转换（map=0F38/0F3A）、x87 超越函数/控制指令均未实现；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
+- **WP3.7 整体仍未达成**：EVEX 扩展寄存器 xmm16..31/ymm16..31/zmm16..31、EVEX 整数/洗牌/转换（map=0F38/0F3A）、x87 超越函数/控制指令均未实现；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
 - 零外部 crate、零 `unsafe_code`、确定性、fail-closed、无 MXCSR 建模（固定 RNE / DAZ=0 / FTZ=0）、无异常向量/IDT 建模、M3 3/8、AC-11 ⚠️ 均延续；无新增已发布缺陷，REG 仍 16 条。

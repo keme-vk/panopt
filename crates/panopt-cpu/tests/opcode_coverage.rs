@@ -6790,8 +6790,8 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             "z=1 aaa=0 真机 #UD",
         ),
         (
-            vec![0x62, 0xF1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
-            "标量 L'L=10 合法超子集（0.78.0 打包已实现）",
+            vec![0x62, 0xF1, 0x76, 0xC8, 0x58, 0xC2, 0xF4],
+            "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
         ),
         (
             vec![0x62, 0xF1, 0x76, 0x98, 0x58, 0x06, 0xF4],
@@ -6904,12 +6904,12 @@ fn evex_avx512_fp_scalar_bcast_illegal_and_out_of_scope_are_reported() {
             "pp=3 W=0 真机 #UD",
         ),
         (
-            vec![0x62, 0xF1, 0x76, 0x28, 0x58, 0x06, 0xF4],
-            "标量 L'L=01 合法超子集",
+            vec![0x62, 0xF1, 0x76, 0x88, 0x58, 0x06, 0xF4],
+            "标量 L'L=01 且 z=1 aaa=0 真机 #UD",
         ),
         (
-            vec![0x62, 0xF1, 0xF7, 0x48, 0x58, 0x06, 0xF4],
-            "标量 SD L'L=10 内存源合法超子集（0.78.0 打包已实现）",
+            vec![0x62, 0xF1, 0xF7, 0xC8, 0x58, 0x06, 0xF4],
+            "标量 SD L'L=10 且 z=1 aaa=0 真机 #UD",
         ),
         (
             vec![0x62, 0xF1, 0x74, 0x88, 0x58, 0x06, 0xF4],
@@ -7377,8 +7377,8 @@ fn evex_zmm_fp_arith_illegal_forms_are_reported() {
             "L'L=11 真机 #UD",
         ),
         (
-            vec![0x62, 0xF1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
-            "标量 L'L=10 合法超子集",
+            vec![0x62, 0xF1, 0x76, 0xC8, 0x58, 0xC2, 0xF4],
+            "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
         ),
         (
             vec![0x62, 0xF1, 0x74, 0x40, 0x58, 0xC2, 0xF4],
@@ -7390,6 +7390,110 @@ fn evex_zmm_fp_arith_illegal_forms_are_reported() {
         ),
         (
             vec![0x62, 0xF1, 0x74, 0x48, 0x51, 0xC2, 0xF4],
+            "op=0x51 未实现",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn evex_scalar_512_semantic_anchors() {
+    let full = 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0u128;
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let three = 3.0f32.to_bits() as u128;
+
+    // VADDSS zmm0, zmm1, zmm2（62 F1 76 48 58 C2）：L'L=10 标量只写低 32 位，
+    // XMM[127:32] 取自第一源，YMM 高半与 ZMM[511:256] 清零（真机核准）。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0x76, 0x48, 0x58, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[0] = full;
+        c_.ymm_hi[0] = full;
+        c_.zmm_hi256[0] = [full, full];
+        c_.xmm[1] = one;
+        c_.xmm[2] = two;
+    });
+    halted(&s, "VADDSS zmm0,zmm1,zmm2");
+    assert_eq!(c.xmm[0], three);
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.zmm_hi256[0], [0; 2]);
+    assert_eq!(c.flags, 0);
+
+    // VADDSS zmm0{k1}{z}, zmm1, DWORD PTR [rsi]（62 F1 76 C9 58 06）：
+    // k1=0 且 z=1 → 低 32 位归零，XMM[127:32] 仍取自第一源，内存只读 4 字节。
+    let data = [0x00, 0x00, 0x80, 0x3F, 0xFF, 0xFF, 0xFF, 0xFF];
+    let (c, m, s) = run_with(&[0x62, 0xF1, 0x76, 0xC9, 0x58, 0x06, 0xF4], |c_, m_| {
+        c_.kregs[1] = 0;
+        c_.xmm[0] = full;
+        c_.ymm_hi[0] = full;
+        c_.zmm_hi256[0] = [full, full];
+        c_.xmm[1] = one | (full & !((1u128 << 32) - 1));
+        m_.write(0x9000, &data).unwrap();
+    });
+    halted(&s, "VADDSS zmm0{k1}{z},zmm1,DWORD PTR [rsi]");
+    assert_eq!(c.xmm[0], full & !((1u128 << 32) - 1));
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.zmm_hi256[0], [0; 2]);
+    let mut out = [0u8; 8];
+    m.read(0x9000, &mut out).unwrap();
+    assert_eq!(&out[..], &data[..]);
+
+    // VADDSD zmm0{k1}, zmm1, QWORD PTR [rsi]（62 F1 F7 49 58 06）：k1=1 合并，
+    // 1.0 + 2.0 = 3.0（f64），XMM[127:64] 取自第一源。
+    let sd = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40];
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0xF7, 0x49, 0x58, 0x06, 0xF4], |c_, m_| {
+        c_.kregs[1] = 1;
+        c_.xmm[0] = full;
+        c_.xmm[1] = 1.0f64.to_bits() as u128 | (full & !((1u128 << 64) - 1));
+        m_.write(0x9000, &sd).unwrap();
+    });
+    halted(&s, "VADDSD zmm0{k1},zmm1,QWORD PTR [rsi]");
+    assert_eq!(
+        c.xmm[0],
+        (3.0f64.to_bits() as u128) | (full & !((1u128 << 64) - 1))
+    );
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.zmm_hi256[0], [0; 2]);
+}
+
+#[test]
+fn evex_scalar_512_illegal_and_out_of_scope_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF1, 0x76, 0xC8, 0x58, 0xC2, 0xF4],
+            "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x88, 0x58, 0x06, 0xF4],
+            "标量 L'L=01 且 z=1 aaa=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0xF6, 0x48, 0x58, 0xC2, 0xF4],
+            "标量 pp=2 W=1 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x77, 0x48, 0x58, 0xC2, 0xF4],
+            "标量 pp=3 W=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x58, 0x06, 0xF4],
+            "标量 b=1 内存源真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x40, 0x58, 0xC2, 0xF4],
+            "标量 V'=0 合法超子集",
+        ),
+        (
+            vec![0x62, 0xE1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
+            "标量 P0≠0xF1 扩展寄存器合法超子集",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x48, 0x51, 0xC2, 0xF4],
             "op=0x51 未实现",
         ),
     ] {
