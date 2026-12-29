@@ -325,7 +325,10 @@ fn avx512_fp_arith_illegal_and_out_of_scope_forms_fault_and_record() {
         ),
         ("L'L=11", evex(0xF1, base_p1, 0x68, 0x58, 0x06, None)),
         ("z=1 aaa=0", evex(0xF1, base_p1, 0x88, 0x58, 0x06, None)),
-        ("L'L=10 512 位", evex(0xF1, base_p1, 0x48, 0x58, 0x06, None)),
+        (
+            "标量 L'L=10 512 位合法超子集（0.78.0 打包已实现）",
+            evex(0xF1, p1_for(32) | 0x02, 0x48, 0x58, 0x06, None),
+        ),
         (
             "b=1 广播 0.73.0 已支持、写掩码/归零 0.74.0 已支持，此处测 b=1 且 z=1 aaa=0 #UD",
             evex(0xF1, base_p1, 0x98, 0x58, 0x06, None),

@@ -193,6 +193,13 @@ pub struct Cpu {
     /// 64 位寄存器；`k1..k7` 由 `EVEX.aaa` 选中，按 lane 位控制合并/归零。
     /// 逐位纳入 `BackendState.kregs` 供差分/见证比较。
     pub kregs: [u64; 8],
+    /// 0.78.0 / WP3.7：AVX-512 ZMM0..15 的 ZMM[255:128] 高 256 位（两个 128 位 lane）。
+    ///
+    /// ZMM[i] = `xmm[i] || ymm_hi[i] || zmm_hi256[i][0] || zmm_hi256[i][1]`（小端）：
+    /// 低 128 位沿用 `xmm`，128..255 沿用 `ymm_hi`，本字段补齐全 512 位。真机核准
+    /// （AMD EPYC 9K65）：`VZEROUPPER` 清 YMM 高 128 位及 ZMM[511:128]；EVEX.128/256
+    /// 写目的时同步清零 ZMM[511:256]。逐位纳入 `BackendState.zmm_hi256`。
+    pub zmm_hi256: [[u128; 2]; 16],
 }
 
 impl Default for Cpu {
@@ -224,6 +231,7 @@ impl Cpu {
             ymm_hi: [0; 16],
             vex_vvvv: 0,
             kregs: [0; 8],
+            zmm_hi256: [[0; 2]; 16],
         }
     }
 
@@ -338,6 +346,48 @@ impl Cpu {
                     .map_err(|e| format!("ymm rip 相对写入失败: {e}"))
             }
         }
+    }
+
+    /// 0.78.0：把 ModRM 的 r/m 操作数解释为 512 位 ZMM 源（四个 128 位 lane）。
+    /// `mod=3` 时编号含 REX.B 扩展；内存操作数按小端读 64 字节（不要求对齐）。
+    fn read_zmm(
+        &self,
+        mem: &GuestMemory,
+        op: &Operand,
+        rip_next: u64,
+    ) -> Result<[u128; 4], String> {
+        match op {
+            Operand::Reg(i) => {
+                let i = *i as usize;
+                Ok([
+                    self.xmm[i],
+                    self.ymm_hi[i],
+                    self.zmm_hi256[i][0],
+                    self.zmm_hi256[i][1],
+                ])
+            }
+            Operand::Mem(a) => {
+                let mut buf = [0u8; 64];
+                mem.read(*a, &mut buf)
+                    .map_err(|e| format!("zmm 内存读取失败: {e}"))?;
+                Ok(Self::zmm_from_le_bytes(&buf))
+            }
+            Operand::RipRel(d) => {
+                let addr = rip_next.wrapping_add(*d as u64);
+                let mut buf = [0u8; 64];
+                mem.read(addr, &mut buf)
+                    .map_err(|e| format!("zmm rip 相对读取失败: {e}"))?;
+                Ok(Self::zmm_from_le_bytes(&buf))
+            }
+        }
+    }
+
+    fn zmm_from_le_bytes(buf: &[u8; 64]) -> [u128; 4] {
+        let mut out = [0u128; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u128::from_le_bytes(buf[i * 16..(i + 1) * 16].try_into().unwrap());
+        }
+        out
     }
 
     fn read_xmm(&self, mem: &GuestMemory, op: &Operand, rip_next: u64) -> Result<u128, String> {
@@ -2143,7 +2193,7 @@ impl Cpu {
         ))
     }
 
-    /// 0.72.0 / 0.73.0 / WP3.7：EVEX 前缀 + AVX-512 128/256 位浮点算术子集。
+    /// 0.72.0 / 0.73.0 / 0.74.0 / 0.78.0 / WP3.7：EVEX 前缀 + AVX-512 128/256/512 位浮点算术子集。
     ///
     /// 真机标定（AMD EPYC 9K65，详见 ADR 0072 / 0073）：
     /// - 0.72.0 打包：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
@@ -2155,9 +2205,12 @@ impl Cpu {
     ///   `b=1` 且 `mod=3` 时真机忽略 b 位，按普通寄存器源打包执行；
     /// - 真机 #UD：`pp/W` 错配（含标量 pp=2/3 且 b=1）、`P1 bit2=0`、`L'L=11`、
     ///   `z=1 且 aaa=0`、`map≠0F`、EVEX 前叠加 REX/66/F2/F3；
+    /// - 0.78.0：`L'L=10`（512 位 ZMM）打包 PS/PD 已实现（含写掩码/归零/广播
+    ///   `{1to16}`/`{1to8}`，见 ADR 0078 / FVECT23）；`pp=2/3`（标量 SS/SD）在
+    ///   `L'L=10` 真机合法但超出本子集，仍显式 Fault + `unsupported_opcodes` 留痕；
     /// - 真机合法但超出本子集（同样显式 Fault + `unsupported_opcodes` 留痕，不宣称
-    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`L'L=10`（512 位 ZMM）、`aaa≠0`（写掩码）、
-    ///   `V'=0`、`pp=2/3` 且 `L'L=01`（256 位标量）；
+    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`aaa≠0` 且 `L'L=10` 标量、`V'=0`、
+    ///   `pp=2/3` 且 `L'L≠0`（256/512 位标量）；
     /// - 语义复用 `fp_lane` / `fp_minmax_lane`；双源不改写，不写 EFLAGS。
     fn exec_evex(&mut self, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
         let (evex, op2) = match Self::parse_evex(c) {
@@ -2186,9 +2239,6 @@ impl Cpu {
                 format!("EVEX 寄存器/寻址扩展 P0={:02X} 未实现", evex.p0),
             );
         }
-        if evex.ll == 2 {
-            return reject(self, "EVEX L'L=10（512 位 ZMM）未实现".into());
-        }
         if !evex.vp {
             return reject(
                 self,
@@ -2197,6 +2247,9 @@ impl Cpu {
                     evex.aaa, evex.z as u8, evex.bcast as u8
                 ),
             );
+        }
+        if matches!(op2, 0x6f | 0x7f) {
+            return self.exec_evex_mov(evex, op2, c, mem, start);
         }
         let (kind, is_max) = match op2 {
             0x58 => (0u8, false),
@@ -2223,12 +2276,148 @@ impl Cpu {
             }
         };
         if scalar && evex.ll != 0 {
-            return reject(self, "EVEX 标量 L'L=01（256 位）超出本子集".into());
+            return reject(
+                self,
+                format!("EVEX 标量 L'L={:02b}（256/512 位）超出本子集", evex.ll),
+            );
         }
         self.exec_evex_fp_arith(evex, op2, c, mem, start, bits, kind, is_max, scalar)
     }
 
-    /// 0.72.0 / 0.73.0：读取 EVEX 标量/广播源（4 或 8 字节，不越界多读）。
+    /// 0.78.0：EVEX.512 `VMOVDQU64` 加载/存储（`0x6F`/`0x7F`，仅 `pp=2,W=1`）。
+    ///
+    /// 真机标定（AMD EPYC 9K65 / GNU as 2.42）：`P1=0xFE`、
+    /// `P2=(z<<7)|(L'L<<5)|(1<<3)|aaa`；`pp/W` 错配、`b=1`（不支持广播）、
+    /// `存储 z=1 且 aaa≠0` 在真机 #UD；加载按 64 位 lane 的 k 位合并/归零并清更高位，
+    /// 存储仅写 enabled lane 的 8 字节（读改写，禁用 lane 内存保持不变）。
+    /// `0x6F` 的 ModRM.reg 为目的 zmm、rm 为源（寄存器或内存）；
+    /// `0x7F` 的 ModRM.reg 为源 zmm、rm 为目的内存。
+    fn exec_evex_mov(
+        &mut self,
+        evex: EvexPrefix,
+        op2: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            Exec::Fault(msg)
+        };
+        if evex.pp != 2 || !evex.w {
+            return reject(self, format!("EVEX 0F {op2:02X} 仅 pp=2 W=1 合法（#UD）"));
+        }
+        if evex.bcast {
+            return reject(self, format!("EVEX 0F {op2:02X} 不支持广播（#UD）"));
+        }
+        if op2 == 0x7F && evex.z && evex.aaa != 0 {
+            return reject(self, "EVEX 存储 z=1 且 aaa≠0 非法（#UD）".into());
+        }
+        let (reg, rm) = match self.modrm(c, evex.rex()) {
+            Some(v) => v,
+            None => return Exec::Fault("EVEX 搬移 ModRM 截断".into()),
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let nbytes = 16usize << evex.ll;
+        let lanes = 2usize << evex.ll;
+        let kbits = if evex.aaa == 0 {
+            0xFFu8
+        } else {
+            (self.kregs[evex.aaa as usize] & 0xFF) as u8
+        };
+        let load = op2 == 0x6F;
+        if !load && matches!(rm, Operand::Reg(_)) {
+            return reject(self, "EVEX 0x7F 存储目的必须为内存（#UD）".into());
+        }
+        let mut src_lanes = [0u64; 8];
+        let mut old_lanes = [0u64; 8];
+        if load {
+            match &rm {
+                Operand::Reg(i) => src_lanes = Self::zmm_u64_lanes(&self.zmm_halves(*i as usize)),
+                Operand::Mem(a) => {
+                    let mut buf = [0u8; 64];
+                    if let Err(e) = mem.read(*a, &mut buf[..nbytes]) {
+                        return Exec::Fault(format!("EVEX VMOVDQU64 内存读取失败: {e}"));
+                    }
+                    for (i, slot) in src_lanes.iter_mut().enumerate().take(lanes) {
+                        *slot = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+                    }
+                }
+                Operand::RipRel(d) => {
+                    let mut buf = [0u8; 64];
+                    if let Err(e) = mem.read(rip_next.wrapping_add(*d as u64), &mut buf[..nbytes]) {
+                        return Exec::Fault(format!("EVEX VMOVDQU64 rip 相对读取失败: {e}"));
+                    }
+                    for (i, slot) in src_lanes.iter_mut().enumerate().take(lanes) {
+                        *slot = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+                    }
+                }
+            }
+            old_lanes = Self::zmm_u64_lanes(&self.zmm_halves(reg as usize));
+            for i in lanes..8 {
+                old_lanes[i] = 0;
+                src_lanes[i] = 0;
+            }
+            for i in 0..lanes {
+                if (kbits >> i) & 1 == 0 {
+                    src_lanes[i] = if evex.z { 0 } else { old_lanes[i] };
+                }
+            }
+            self.write_zmm_u64_lanes(reg as usize, src_lanes, evex.ll);
+            return Exec::Normal;
+        }
+        src_lanes = Self::zmm_u64_lanes(&self.zmm_halves(reg as usize));
+        let addr = match &rm {
+            Operand::Mem(a) => *a,
+            Operand::RipRel(d) => rip_next.wrapping_add(*d as u64),
+            Operand::Reg(_) => unreachable!(),
+        };
+        let mut buf = [0u8; 64];
+        if let Err(e) = mem.read(addr, &mut buf[..nbytes]) {
+            return Exec::Fault(format!("EVEX VMOVDQU64 读改写失败: {e}"));
+        }
+        for (i, slot) in old_lanes.iter_mut().enumerate().take(lanes) {
+            *slot = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+        for i in 0..lanes {
+            if (kbits >> i) & 1 != 0 {
+                buf[i * 8..(i + 1) * 8].copy_from_slice(&src_lanes[i].to_le_bytes());
+            }
+        }
+        if let Err(e) = mem.write(addr, &buf[..nbytes]) {
+            return Exec::Fault(format!("EVEX VMOVDQU64 内存写入失败: {e}"));
+        }
+        Exec::Normal
+    }
+
+    fn zmm_halves(&self, i: usize) -> [u128; 4] {
+        [
+            self.xmm[i],
+            self.ymm_hi[i],
+            self.zmm_hi256[i][0],
+            self.zmm_hi256[i][1],
+        ]
+    }
+
+    fn zmm_u64_lanes(v: &[u128; 4]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (v[i / 2] >> ((i % 2) * 64)) as u64;
+        }
+        out
+    }
+
+    fn write_zmm_u64_lanes(&mut self, i: usize, lanes: [u64; 8], ll: u8) {
+        let mut v = [0u128; 4];
+        for (j, slot) in v.iter_mut().enumerate() {
+            *slot = (lanes[2 * j] as u128) | ((lanes[2 * j + 1] as u128) << 64);
+        }
+        self.xmm[i] = v[0];
+        self.ymm_hi[i] = if ll == 0 { 0 } else { v[1] };
+        self.zmm_hi256[i] = if ll == 2 { [v[2], v[3]] } else { [0; 2] };
+    }
+
+    /// 0.78.0：读取 EVEX 标量/广播源（4 或 8 字节，不越界多读）。
     fn read_evex_narrow(
         &self,
         mem: &GuestMemory,
@@ -2285,13 +2474,26 @@ impl Cpu {
         let rip_next = start.wrapping_add(c.p as u64);
         let mask = Self::xmm_lane_mask(bits as u32);
         let kbits = if evex.aaa == 0 {
-            0xFFFFu16
+            u64::MAX
         } else {
-            self.kregs[evex.aaa as usize] as u16
+            self.kregs[evex.aaa as usize]
         };
         let vv = evex.vvvv as usize;
         let a0 = self.xmm[vv];
-        let a1 = if evex.ll == 0 { 0 } else { self.ymm_hi[vv] };
+        let lhs = [
+            a0,
+            if evex.ll == 0 { 0 } else { self.ymm_hi[vv] },
+            if evex.ll == 2 {
+                self.zmm_hi256[vv][0]
+            } else {
+                0
+            },
+            if evex.ll == 2 {
+                self.zmm_hi256[vv][1]
+            } else {
+                0
+            },
+        ];
         let lane = |bits: u8, a: u64, b: u64| -> Result<u64, String> {
             if op2 == 0x5d || op2 == 0x5f {
                 Ok(Self::fp_minmax_lane(bits, a, b, is_max))
@@ -2300,11 +2502,24 @@ impl Cpu {
             }
         };
         let dst0 = self.xmm[reg as usize];
-        let dst1 = if evex.ll == 0 {
-            0
-        } else {
-            self.ymm_hi[reg as usize]
-        };
+        let dst = [
+            dst0,
+            if evex.ll == 0 {
+                0
+            } else {
+                self.ymm_hi[reg as usize]
+            },
+            if evex.ll == 2 {
+                self.zmm_hi256[reg as usize][0]
+            } else {
+                0
+            },
+            if evex.ll == 2 {
+                self.zmm_hi256[reg as usize][1]
+            } else {
+                0
+            },
+        ];
         if scalar {
             let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
                 Ok(v) => v,
@@ -2322,13 +2537,14 @@ impl Cpu {
                 (dst0 & mask) as u64
             };
             // 标量高位 [127:bits] 恒取自第一源（真机标定，z=0/1 与 k 位均不影响），
-            // L=0 清 YMM 高半。
+            // L=0 清 YMM 高半与 ZMM[511:256]。
             self.xmm[reg as usize] = (a0 & (u128::MAX ^ mask)) | (lo as u128);
             self.ymm_hi[reg as usize] = 0;
+            self.zmm_hi256[reg as usize] = [0; 2];
             return Exec::Normal;
         }
         let bcast_mem = evex.bcast && !matches!(rm, Operand::Reg(_));
-        let rhs = if bcast_mem {
+        let rhs: [u128; 4] = if bcast_mem {
             let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
                 Ok(v) => v,
                 Err(e) => return Exec::Fault(e),
@@ -2337,26 +2553,29 @@ impl Cpu {
             for i in 0..(128 / bits as usize) {
                 v |= (b as u128) << (i * bits as usize);
             }
-            (v, v)
+            [v; 4]
         } else if evex.ll == 0 {
             match self.read_xmm(mem, &rm, rip_next) {
-                Ok(v) => (v, 0u128),
+                Ok(v) => [v, 0, 0, 0],
+                Err(e) => return Exec::Fault(e),
+            }
+        } else if evex.ll == 1 {
+            match self.read_ymm(mem, &rm, rip_next) {
+                Ok(v) => [v.0, v.1, 0, 0],
                 Err(e) => return Exec::Fault(e),
             }
         } else {
-            match self.read_ymm(mem, &rm, rip_next) {
+            match self.read_zmm(mem, &rm, rip_next) {
                 Ok(v) => v,
                 Err(e) => return Exec::Fault(e),
             }
         };
-        let lhs = (a0, a1);
-        let dst = (dst0, dst1);
         let lanes = if bits == 32 { 4 } else { 2 };
-        let mut halves = [0u128; 2];
-        for (h, hslot) in halves.iter_mut().enumerate().take(evex.ll as usize + 1) {
-            let la = if h == 0 { lhs.0 } else { lhs.1 };
-            let rb = if h == 0 { rhs.0 } else { rhs.1 };
-            let old = if h == 0 { dst.0 } else { dst.1 };
+        let mut halves = [0u128; 4];
+        for (h, hslot) in halves.iter_mut().enumerate().take(1usize << evex.ll) {
+            let la = lhs[h];
+            let rb = rhs[h];
+            let old = dst[h];
             let mut out = 0u128;
             for i in 0..lanes {
                 let shift = i * bits as usize;
@@ -2379,6 +2598,12 @@ impl Cpu {
         }
         self.xmm[reg as usize] = halves[0];
         self.ymm_hi[reg as usize] = if evex.ll == 0 { 0 } else { halves[1] };
+        // 0.78.0 真机核准：EVEX.128/256 写目的同步清 ZMM[511:256]；L'L=10 写满四半。
+        self.zmm_hi256[reg as usize] = if evex.ll == 2 {
+            [halves[2], halves[3]]
+        } else {
+            [0; 2]
+        };
         Exec::Normal
     }
 
@@ -2974,6 +3199,8 @@ impl Cpu {
                     return Exec::Fault("VEX 77 需 pp=0（VZEROUPPER/VZEROALL）".into());
                 }
                 self.ymm_hi = [0; 16];
+                // 0.78.0 真机核准：VZEROUPPER 同时清 ZMM[511:128]（保留 XMM）。
+                self.zmm_hi256 = [[0; 2]; 16];
                 if vex.l {
                     self.xmm = [0; 16];
                 }
@@ -4414,6 +4641,8 @@ impl Cpu {
                 }
                 self.ymm_hi = [0; 16];
                 self.xmm = [0; 16];
+                // 0.78.0 真机核准：VZEROALL 同时清 ZMM[511:128]。
+                self.zmm_hi256 = [[0; 2]; 16];
                 Exec::Normal
             }
             // VMOVDQA/U（6F/7F，pp=66/F3）：整 256 位搬移。

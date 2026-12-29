@@ -2318,8 +2318,8 @@ mod tests {
         // 0.71.0：case 扩到 128（+ avx2_minmax 覆盖 AVX2/SSE4.1 有符号/无符号整数极值）。
         // 0.72.0：case 扩到 129（+ avx512_fp_arith 覆盖 EVEX/AVX-512 128/256 位打包浮点算术）。
         // 0.75.0：case 扩到 132（+ avx512_opmask_logic 覆盖 AVX-512 opmask 逻辑/测试族）。
-        // 0.77.0：case 扩到 134（+ avx512_opmask_byte 覆盖 AVX-512BW 字节 opmask 形态族）。
-        assert_eq!(pfbt.matches("\nCASE ").count(), 134);
+        // 0.78.0：case 扩到 135（+ avx512_zmm_fp_arith 覆盖 EVEX.512 打包浮点算术）。
+        assert_eq!(pfbt.matches("\nCASE ").count(), 135);
 
         let clean = cpu_diff_foreign_json(&pfbt, false, false, 256).expect("PFBT 往返必须可导入");
         assert!(clean.contains("\"diffs\":0,\"equal\":true,\"reports\":"));

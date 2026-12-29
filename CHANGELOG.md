@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.77.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.78.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,31 @@
 
 
 
+
+## [0.78.0] · 2026-12-29 · EVEX.512（512 位 ZMM）打包浮点算术 + FVECT23 期望值表
+
+### 1. 指令与语义（ADR 0078）
+
+- `Cpu` 与 `BackendState` 新增 `zmm_hi256: [[u128; 2]; 16]`，完整建模 ZMM0..15 全 512 位（四半 128 位）；真机核准 `VZEROUPPER` 清 ZMM[511:128]、EVEX.128/256 写目的清 ZMM[511:256]，VEX.128/256 与 VEX.256 `VZEROALL` 路径同步。
+- 落地 **12 个 EVEX.512 打包浮点形态**：6 opcode（`VADD 58`/`VSUB 5C`/`VMUL 59`/`VDIV 5E`/`VMIN 5D`/`VMAX 5F`）× PS（`pp=0,W=0`，16 个 32 位 lane）/ PD（`pp=1,W=1`，8 个 64 位 lane），`L'L=10`；精确编码 `62 F1 (0x74|0xF5) p2 op modrm`，`p2=(z<<7)|(2<<5)|(b<<4)|(1<<3)|aaa`，支持写掩码合并/归零与内存源广播 `{1to16}`/`{1to8}`（`b=1` 且寄存器源忽略 b 位），全族保持 EFLAGS。
+- 同步落地 EVEX `VMOVDQU64` 加载/存储（`0x6F`/`0x7F`，仅 `pp=2,W=1`、`P1=0xFE`，按 64 位 lane 的 k 位合并/归零与读改写存储）作为 512 位搬运子集；`pp/W` 错配、`b=1`、存储 `z=1 且 aaa≠0` 显式 #UD。
+- 真机合法但超出本子集（标量 `pp=2/3` 且 `L'L≠0`、`P0≠0xF1` 扩展寄存器、`V'=0`、EVEX 整数/洗牌/转换）显式 Fault + `unsupported_opcodes` 留痕，不宣称 #UD。
+
+### 2. FVECT23 期望值表（`PANOPT-FVECT23`）
+
+- `differential/float_vectors_avx512_zmm_fp_arith.py` → `.json`：**600 行**（12 形态 × 50 行），digest `0x11036fe2f81b656f`，行格式 `op|kind|dst|reg|src|mem|aaa|kmask|z|expect|flags`；纯标准库离线工具。
+- 独立 Python 精确有理数语义模型（`Fraction` + IEEE-754 RNE，含 NaN/±0/次正规/Inf/indefinite 与 MIN/MAX 比较）：`--verify bad=0`；独立 `.s` 精确编码真机 runner（328 字节 state + 64 字节守卫页数据区）逐行核对 **600/600 bad 0**。
+
+### 3. 测试、差分与门禁
+
+- `BackendState.zmm_hi256` 逐位纳入严格档与语义档差分比较；PFBT v1 新增可选 `zmm=` 字段（旧 PFBT 缺省全 0 向后兼容）。
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_zmm_fp_arith.rs` 4 条 + `opcode_coverage` 238→**240**（+2），同步更新 0.72.0/0.73.0 四处旧「`L'L=10` 未实现」负例为标量 L=10 合法超子集；全量 debug / release 各 868→**876**。
+- 差分 case 134→**135**（`avx512_zmm_fp_arith`：2351 字节代码、24 个输出块覆盖 12 形态 × 寄存器/广播源，`vzeroall` 收尾）+ d48 两条（`differential::` 97→**99**）；`cpu-diff --verbose` `cases:135 steps:3803 diffs:0 equal:true`；`--inject` `diffs:3850 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 24→**25**（`skipped 25 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT23、ADR 0057..0078）。
+
+### 4. 版本与发布
+
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.77.0→**0.78.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.77.0] · 2026-12-28 · AVX-512BW 字节 opmask 形态族 + FVECT22 期望值表
 

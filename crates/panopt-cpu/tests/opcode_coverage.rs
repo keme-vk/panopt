@@ -6790,8 +6790,8 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             "z=1 aaa=0 真机 #UD",
         ),
         (
-            vec![0x62, 0xF1, 0x74, 0x48, 0x58, 0xC2, 0xF4],
-            "L'L=10 512 位未实现",
+            vec![0x62, 0xF1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
+            "标量 L'L=10 合法超子集（0.78.0 打包已实现）",
         ),
         (
             vec![0x62, 0xF1, 0x76, 0x98, 0x58, 0x06, 0xF4],
@@ -6908,8 +6908,8 @@ fn evex_avx512_fp_scalar_bcast_illegal_and_out_of_scope_are_reported() {
             "标量 L'L=01 合法超子集",
         ),
         (
-            vec![0x62, 0xF1, 0x74, 0x58, 0x58, 0x06, 0xF4],
-            "广播 L'L=10 512 位未实现",
+            vec![0x62, 0xF1, 0xF7, 0x48, 0x58, 0x06, 0xF4],
+            "标量 SD L'L=10 内存源合法超子集（0.78.0 打包已实现）",
         ),
         (
             vec![0x62, 0xF1, 0x74, 0x88, 0x58, 0x06, 0xF4],
@@ -7269,6 +7269,128 @@ fn vex_avx512_opmask_byte_illegal_forms_are_reported() {
         (
             vec![0xC4, 0xC1, 0xED, 0x4A, 0xCB, 0xF4],
             "KADDB VEX.B k8..15 未实现",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+}
+
+#[test]
+fn evex_zmm_fp_arith_semantic_anchors() {
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let quad = one | (one << 32) | (one << 64) | (one << 96);
+
+    // VADDPS zmm0{k1}{z}, zmm1, zmm2（62 F1 74 C9 58 C2）：
+    // k1=0xA5A5（16 位）按 16 个 32 位 lane 合并/归零，ZMM[511:256] 高半真实写入。
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0x74, 0xC9, 0x58, 0xC2, 0xF4], |c_, _| {
+        c_.kregs[1] = 0xA5A5;
+        c_.zmm_hi256[0] = [0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA; 2];
+        c_.xmm[1] = quad;
+        c_.ymm_hi[1] = quad;
+        c_.zmm_hi256[1] = [quad, quad];
+        c_.xmm[2] = quad;
+        c_.ymm_hi[2] = quad;
+        c_.zmm_hi256[2] = [quad, quad];
+    });
+    halted(&s, "VADDPS zmm0{k1}{z},zmm1,zmm2");
+    // k1=0xA5A5 = 1010_0101_1010_0101：半 0/2 偶数 lane 启用，半 1/3 奇数 lane 启用；
+    // z=1 归零禁用 lane，每个启用 lane 为 1.0+1.0=2.0。
+    let even = two | (two << 64);
+    let odd = (two << 32) | (two << 96);
+    assert_eq!(c.xmm[0], even);
+    assert_eq!(c.ymm_hi[0], odd);
+    assert_eq!(c.zmm_hi256[0], [even, odd]);
+    assert_eq!(c.kregs[1], 0xA5A5);
+    assert_eq!(c.flags, 0);
+
+    // VADDPS zmm0{k2}, zmm1, DWORD PTR [rsi]{1to16}（62 F1 74 5A 58 06）：
+    // z=0 合并、k2=0x8000 仅最高 lane 启用，广播只读 4 字节；其余 lane 保留目的旧值。
+    let data = [0x00, 0x00, 0x80, 0x3F, 0xFF, 0xFF, 0xFF, 0xFF];
+    let (c, m, s) = run_with(&[0x62, 0xF1, 0x74, 0x5A, 0x58, 0x06, 0xF4], |c_, m_| {
+        c_.kregs[2] = 0x8000;
+        c_.xmm[0] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+        c_.ymm_hi[0] = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+        c_.zmm_hi256[0] = [0x5555_5555_5555_5555_5555_5555_5555_5555; 2];
+        m_.write(0x9000, &data).unwrap();
+    });
+    halted(&s, "VADDPS zmm0{k2},zmm1,DWORD BCST [rsi]");
+    let old = 0x5555_5555_5555_5555_5555_5555_5555_5555u128;
+    assert_eq!(c.xmm[0], old);
+    assert_eq!(c.ymm_hi[0], old);
+    assert_eq!(c.zmm_hi256[0][0], old);
+    assert_eq!(
+        c.zmm_hi256[0][1],
+        (one << 96) | (old & ((1u128 << 96) - 1)),
+        "最高 lane 0+1=1，其余保留旧值"
+    );
+    assert_eq!(m.read_u32(0x9000).unwrap(), 0x3F80_0000);
+
+    // 64 字节内存源 VADDPD zmm0,zmm1,ZMMWORD PTR [rsi]（62 F1 F5 48 58 06）
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0xF5, 0x48, 0x58, 0x06, 0xF4], |c_, m_| {
+        let f1 = 1.0f64.to_bits() as u128;
+        for i in 0..8 {
+            m_.write_u64(0x9000 + i * 8, 2.0f64.to_bits()).unwrap();
+            let sh = ((i % 2) * 64) as u32;
+            match i / 2 {
+                0 => c_.xmm[1] |= f1 << sh,
+                1 => c_.ymm_hi[1] |= f1 << sh,
+                2 => c_.zmm_hi256[1][0] |= f1 << sh,
+                _ => c_.zmm_hi256[1][1] |= f1 << sh,
+            }
+        }
+    });
+    halted(&s, "VADDPD zmm0,zmm1,ZMMWORD PTR [rsi]");
+    let q = 3.0f64.to_bits() as u128;
+    let half = q | (q << 64);
+    assert_eq!(c.xmm[0], half);
+    assert_eq!(c.ymm_hi[0], half);
+    assert_eq!(c.zmm_hi256[0], [half, half]);
+}
+
+#[test]
+fn evex_zmm_fp_arith_illegal_forms_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF1, 0x74, 0xC8, 0x58, 0xC2, 0xF4],
+            "z=1 aaa=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0xF4, 0x48, 0x58, 0xC2, 0xF4],
+            "pp=0 W=1 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x75, 0x48, 0x58, 0xC2, 0xF4],
+            "pp=1 W=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x70, 0x48, 0x58, 0xC2, 0xF4],
+            "P1 bit2=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x68, 0x58, 0xC2, 0xF4],
+            "L'L=11 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
+            "标量 L'L=10 合法超子集",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x40, 0x58, 0xC2, 0xF4],
+            "V'=0 合法超子集",
+        ),
+        (
+            vec![0x62, 0xE1, 0x74, 0x48, 0x58, 0xC2, 0xF4],
+            "P0≠0xF1 扩展寄存器合法超子集",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x48, 0x51, 0xC2, 0xF4],
+            "op=0x51 未实现",
         ),
     ] {
         let (c, _, s) = run(&code);

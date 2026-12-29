@@ -59,5 +59,5 @@ kmovb k1,al / k1,dil / bl,k1  FAIL（真机 #UD）
 
 ## 5. 边界与结论
 
-- **WP3.7 整体仍未达成**：512 位 ZMM（`L'L=10`）、EVEX 标量 `L=1`、EVEX 扩展寄存器 xmm16..31/ymm16..31、EVEX 整数/洗牌/转换、x87 超越函数/控制指令均未实现；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
+- **WP3.7 整体仍未达成**：EVEX 标量 `L=1`、EVEX 扩展寄存器 xmm16..31/ymm16..31/zmm16..31、EVEX 整数/洗牌/转换、x87 超越函数/控制指令均未实现（512 位 ZMM 打包浮点算术已在 0.78.0 落地，见 ADR 0078）；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
 - 零外部 crate、零 `unsafe_code`、确定性、fail-closed、无 MXCSR 建模（固定 RNE / DAZ=0 / FTZ=0）、无异常向量/IDT 建模、M3 3/8、AC-11 ⚠️ 均延续；无新增已发布缺陷，REG 仍 16 条。

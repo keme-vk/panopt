@@ -75,6 +75,23 @@ fn parse_xmm_list(s: &str) -> Result<[u128; 16], String> {
     Ok(out)
 }
 
+/// 0.78.0：解析 32 个 128 位 ZMM 高半 lane（ZMM[511:128]）。
+fn parse_zmm_list(s: &str) -> Result<[[u128; 2]; 16], String> {
+    let mut out = [[0u128; 2]; 16];
+    if s.is_empty() {
+        return Ok(out);
+    }
+    let items: Vec<&str> = s.split(',').collect();
+    if items.len() != 32 {
+        return Err(format!("zmm 字段需要 32 项，实际 {} 项", items.len()));
+    }
+    for (i, v) in items.iter().enumerate() {
+        let t = v.strip_prefix("0x").unwrap_or(v);
+        out[i / 2][i % 2] = u128::from_str_radix(t, 16).map_err(|_| format!("非法 zmm 值: {v}"))?;
+    }
+    Ok(out)
+}
+
 /// 可选字段：缺失时返回 None（用于向后兼容新增字段）。
 fn opt_field<'a>(kv: &'a [&'a str], key: &str) -> Option<&'a str> {
     let needle = format!("{key}=");
@@ -252,12 +269,19 @@ fn parse_state_fields(kv: &[&str]) -> Result<BackendState, String> {
     };
     let mut kregs = [0u64; 8];
     kregs.copy_from_slice(&k_list);
+    // 0.78.0：zmm_hi256 为 ZMM[511:128] 的高 256 位（32 个 128 位 lane）；
+    // 旧后端/PFBT 缺省视为全 0（向后兼容）。
+    let zmm_hi256 = match opt_field(kv, "zmm") {
+        Some(v) => parse_zmm_list(v)?,
+        None => [[0u128; 2]; 16],
+    };
     Ok(BackendState {
         regs,
         xmm,
         ymm_hi,
         vex_vvvv,
         kregs,
+        zmm_hi256,
         rip,
         flags: parse_hex(field(kv, "flags")?)?,
         halted,
@@ -403,11 +427,19 @@ fn fmt_state(a: &BackendState) -> String {
         .map(|v| format!("{v:016x}"))
         .collect::<Vec<_>>()
         .join(",");
+    let zmm = a
+        .zmm_hi256
+        .iter()
+        .flat_map(|h| h.iter())
+        .map(|v| format!("{v:032x}"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "regs={} xmm={} ymm={} vvvv={:#x} k={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
+        "regs={} xmm={} ymm={} zmm={} vvvv={:#x} k={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
         regs,
         xmm,
         ymm,
+        zmm,
         a.vex_vvvv,
         kregs,
         a.rip,
