@@ -333,11 +333,7 @@ fn avx512_fp_arith_illegal_and_out_of_scope_forms_fault_and_record() {
             "b=1 广播 0.73.0 已支持、写掩码/归零 0.74.0 已支持，此处测 b=1 且 z=1 aaa=0 #UD",
             evex(0xF1, base_p1, 0x98, 0x58, 0x06, None),
         ),
-        ("V'=0", evex(0xF1, base_p1, 0x00, 0x58, 0x06, None)),
-        (
-            "P0≠0xF1 寄存器扩展",
-            evex(0xE1, base_p1, 0x08, 0x58, 0x06, None),
-        ),
+        // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除（见 ADR 0080 / FVECT25）。
         ("map=0F38", evex(0xF2, base_p1, 0x08, 0x58, 0x06, None)),
         (
             "标量 pp=2 且 b=1 真机 #UD",

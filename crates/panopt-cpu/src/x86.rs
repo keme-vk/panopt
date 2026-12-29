@@ -89,8 +89,11 @@ impl VexPrefix {
 /// 字段按 Intel SDM §2.3.5：P0 = `[R X B R' mmmmm]`（R/X/B/R' 为反转位，
 /// 0 = 寄存器/寻址扩展；mmmmm=1 表示 0F map）；P1 = `[W vvvv 1 pp]`（vvvv
 /// 已反转成常规寄存器号 0..15）；P2 = `[z L'L b V' aaa]`。
-/// 本版子集接受 P0=0xF1（无扩展）、L'L=0/1、V'=1、z/aaa（含写掩码与归零）；
+/// 0.80.0 起接受完整 32 寄存器扩展（P0 任意 R/X/B/R'、P2 V'=0/1）；
 /// 其余形态由 `exec_evex` 按真机 #UD 或合法超子集 fail-closed 收口。
+/// 真机（AMD EPYC 9K65 / objdump 2.42）核准寄存器扩展位映射：
+/// `ModRM.reg = R̄' R̄ reg3`、`ModRM.rm(mod=3) = X̄ B̄ rm3`、`vvvv = V̄' vvvv4`；
+/// 内存寻址仍按 GPR 0..15 解析（`B̄` 扩 base、`X̄` 扩 SIB index）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EvexPrefix {
     pub p0: u8,
@@ -111,9 +114,15 @@ pub(crate) struct EvexPrefix {
 }
 
 impl EvexPrefix {
-    /// 与 `VexPrefix::rex()` 相同，把反转的 R/X/B 转成 legacy REX 低三位。
+    /// 与 `VexPrefix::rex()` 相同，把反转的 R/X/B 转成 legacy REX 低三位，
+    /// 供内存寻址 `ea_operand` 复用（GPR 仍为 16 个）。
     pub(crate) fn rex(self) -> u8 {
         ((self.r ^ 1) << 2) | ((self.x ^ 1) << 1) | (self.b ^ 1)
+    }
+
+    /// 0.80.0：EVEX 第一源寄存器号 0..31（`V'` 为 bit4 反转位）。
+    pub(crate) fn vvvv_full(self) -> u8 {
+        (((self.vp as u8 ^ 1) & 1) << 4) | self.vvvv
     }
 }
 
@@ -135,9 +144,10 @@ pub enum Step {
 #[derive(Debug, Clone)]
 pub struct Cpu {
     pub regs: [u64; 16],
-    /// 0.32.0 / WP3.7：16 个 128 位 SIMD 寄存器（SSE2 子集）。
+    /// 0.32.0 / 0.80.0 / WP3.7：32 个 128 位 SIMD 寄存器（xmm0..31，0..15 供
+    /// legacy/SSE2/VEX、0..31 供 EVEX 扩展寄存器）。
     /// 每个 lane 用 `u128` 表示，小端序与内存布局一致，便于逐位差分。
-    pub xmm: [u128; 16],
+    pub xmm: [u128; 32],
     pub rip: u64,
     pub flags: u64,
     pub halted: bool,
@@ -173,13 +183,12 @@ pub struct Cpu {
     pub x87_sw: u16,
     /// x87 tag word（2 位/物理槽：0=valid 1=zero 2=special 3=empty；FINIT=0xFFFF）。
     pub x87_tag: u16,
-    /// 0.61.0 / WP3.7：AVX（VEX 编码）支持——YMM0..15 的高 128 位。
+    /// 0.61.0 / 0.80.0 / WP3.7：AVX（VEX 编码）YMM0..15 与 EVEX YMM16..31 的高 128 位。
     ///
-    /// 本版只实现 **128 位（L=0）XMM 形态** 的 VEX 指令；L=1（256 位 YMM）显式
-    /// 未实现（Fault + `unsupported_opcodes` 记 0x0fxx）。旧 `xmm: [u128;16]`
-    /// 字段与语义不变（低 128 位）；`ymm_hi` 仅由 VZEROUPPER/VZEROALL 清零，
-    /// 并逐位进入差分/见证（`BackendState.ymm_hi`）。
-    pub ymm_hi: [u128; 16],
+    /// 0..15 供 legacy/SSE2/VEX 与 EVEX 低半寄存器使用；16..31 仅 EVEX 扩展寄存器
+    /// 可达。`VZEROUPPER`/`VZEROALL` 清全部 32 项。逐位进入差分/见证
+    /// （`BackendState.ymm_hi` 与 `BackendState.ymm_hi_ext`）。
+    pub ymm_hi: [u128; 32],
     /// 0.61.0：当前 VEX 指令的 vvvv（0..15）。
     ///
     /// 解释器是单线程顺序执行，所以把 vvvv 存进 `Cpu` 而不是改 60 个 XMM 辅助
@@ -193,13 +202,13 @@ pub struct Cpu {
     /// 64 位寄存器；`k1..k7` 由 `EVEX.aaa` 选中，按 lane 位控制合并/归零。
     /// 逐位纳入 `BackendState.kregs` 供差分/见证比较。
     pub kregs: [u64; 8],
-    /// 0.78.0 / WP3.7：AVX-512 ZMM0..15 的 ZMM[255:128] 高 256 位（两个 128 位 lane）。
+    /// 0.78.0 / 0.80.0 / WP3.7：AVX-512 ZMM0..31 的 ZMM[255:128] 高 256 位（两个 128 位 lane）。
     ///
     /// ZMM[i] = `xmm[i] || ymm_hi[i] || zmm_hi256[i][0] || zmm_hi256[i][1]`（小端）：
     /// 低 128 位沿用 `xmm`，128..255 沿用 `ymm_hi`，本字段补齐全 512 位。真机核准
     /// （AMD EPYC 9K65）：`VZEROUPPER` 清 YMM 高 128 位及 ZMM[511:128]；EVEX.128/256
-    /// 写目的时同步清零 ZMM[511:256]。逐位纳入 `BackendState.zmm_hi256`。
-    pub zmm_hi256: [[u128; 2]; 16],
+    /// 写目的时同步清零 ZMM[511:256]。逐位纳入 `BackendState.zmm_hi256` 与 `zmm_hi256_ext`。
+    pub zmm_hi256: [[u128; 2]; 32],
 }
 
 impl Default for Cpu {
@@ -212,7 +221,7 @@ impl Cpu {
     pub fn new() -> Self {
         Self {
             regs: [0; 16],
-            xmm: [0; 16],
+            xmm: [0; 32],
             rip: 0,
             flags: 0,
             halted: false,
@@ -228,10 +237,10 @@ impl Cpu {
             x87_cw: crate::x87::DEFAULT_CW,
             x87_sw: 0,
             x87_tag: 0xFFFF,
-            ymm_hi: [0; 16],
+            ymm_hi: [0; 32],
             vex_vvvv: 0,
             kregs: [0; 8],
-            zmm_hi256: [[0; 2]; 16],
+            zmm_hi256: [[0; 2]; 32],
         }
     }
 
@@ -2193,7 +2202,7 @@ impl Cpu {
         ))
     }
 
-    /// 0.72.0 / 0.73.0 / 0.74.0 / 0.78.0 / 0.79.0 / WP3.7：EVEX 前缀 + AVX-512 128/256/512 位浮点算术子集。
+    /// 0.72.0 / 0.73.0 / 0.74.0 / 0.78.0 / 0.79.0 / 0.80.0 / WP3.7：EVEX 前缀 + AVX-512 128/256/512 位浮点算术子集。
     ///
     /// 真机标定（AMD EPYC 9K65，详见 ADR 0072 / 0073）：
     /// - 0.72.0 打包：`58/5C/59/5E/5D/5F` × `pp=0,W=0`（PS，32 位 lane）/
@@ -2210,8 +2219,10 @@ impl Cpu {
     /// - 0.79.0：标量 SS/SD（`pp=2/3`）扩展到 `L'L=01/10`（256/512 位向量长度），
     ///   真机核准：低 32/64 位按 `k[aaa]` bit0 合并/归零，XMM[127:bits] 取自第一源，
     ///   ZMM[511:128] 清零、EFLAGS 保持（见 ADR 0079 / FVECT24）；
+    /// - 0.80.0：32 寄存器扩展（`P0` 任意 R/X/B/R'、`V'=0` 对应 vvvv16..31）已实现，
+    ///   此前「`P0≠0xF1` / `V'=0` 合法超子集」负例相应收口（见 ADR 0080 / FVECT25）；
     /// - 真机合法但超出本子集（同样显式 Fault + `unsupported_opcodes` 留痕，不宣称
-    ///   #UD）：`P0≠0xF1`（32 寄存器扩展）、`V'=0`、标量 `b=1` 寄存器源（真机忽略 b 位）；
+    ///   #UD）：标量 `b=1` 寄存器源（真机忽略 b 位）、EVEX 整数/洗牌/转换/map≠0F；
     /// - 语义复用 `fp_lane` / `fp_minmax_lane`；双源不改写，不写 EFLAGS。
     fn exec_evex(&mut self, c: &mut Code<'_>, mem: &mut GuestMemory, start: u64) -> Exec {
         let (evex, op2) = match Self::parse_evex(c) {
@@ -2233,21 +2244,6 @@ impl Cpu {
         }
         if evex.z && evex.aaa == 0 {
             return reject(self, "EVEX z=1 且 aaa=0 非法（#UD）".into());
-        }
-        if evex.p0 != 0xF1 {
-            return reject(
-                self,
-                format!("EVEX 寄存器/寻址扩展 P0={:02X} 未实现", evex.p0),
-            );
-        }
-        if !evex.vp {
-            return reject(
-                self,
-                format!(
-                    "EVEX V'=0 未实现（aaa={} z={} b={}）",
-                    evex.aaa, evex.z as u8, evex.bcast as u8
-                ),
-            );
         }
         if matches!(op2, 0x6f | 0x7f) {
             return self.exec_evex_mov(evex, op2, c, mem, start);
@@ -2308,7 +2304,7 @@ impl Cpu {
         if op2 == 0x7F && evex.z && evex.aaa != 0 {
             return reject(self, "EVEX 存储 z=1 且 aaa≠0 非法（#UD）".into());
         }
-        let (reg, rm) = match self.modrm(c, evex.rex()) {
+        let (reg, rm) = match self.modrm_evex(c, evex) {
             Some(v) => v,
             None => return Exec::Fault("EVEX 搬移 ModRM 截断".into()),
         };
@@ -2451,7 +2447,7 @@ impl Cpu {
         is_max: bool,
         scalar: bool,
     ) -> Exec {
-        let (reg, rm) = match self.modrm(c, evex.rex()) {
+        let (reg, rm) = match self.modrm_evex(c, evex) {
             Some(v) => v,
             None => return Exec::Fault("EVEX 浮点 ModRM 截断".into()),
         };
@@ -2473,7 +2469,7 @@ impl Cpu {
         } else {
             self.kregs[evex.aaa as usize]
         };
-        let vv = evex.vvvv as usize;
+        let vv = evex.vvvv_full() as usize;
         let a0 = self.xmm[vv];
         let lhs = [
             a0,
@@ -3193,11 +3189,13 @@ impl Cpu {
                 if pp != 0 {
                     return Exec::Fault("VEX 77 需 pp=0（VZEROUPPER/VZEROALL）".into());
                 }
-                self.ymm_hi = [0; 16];
-                // 0.78.0 真机核准：VZEROUPPER 同时清 ZMM[511:128]（保留 XMM）。
-                self.zmm_hi256 = [[0; 2]; 16];
+                self.ymm_hi = [0; 32];
+                // 0.78.0 / 0.80.0 真机核准：VZEROUPPER 清全部 32 个 ZMM 的 ZMM[511:128]
+                // 并保留全部 XMM[127:0]；VZEROALL 额外清 xmm0..15（全 512 位），
+                // 但**保留 xmm16..31 的低 128 位**（AMD EPYC 9K65 实测）。
+                self.zmm_hi256 = [[0; 2]; 32];
                 if vex.l {
-                    self.xmm = [0; 16];
+                    self.xmm[..16].fill(0);
                 }
                 Exec::Normal
             }
@@ -4634,10 +4632,11 @@ impl Cpu {
                 if pp != 0 {
                     return Exec::Fault("VEX.256 77 需 pp=0（VZEROALL）".into());
                 }
-                self.ymm_hi = [0; 16];
-                self.xmm = [0; 16];
-                // 0.78.0 真机核准：VZEROALL 同时清 ZMM[511:128]。
-                self.zmm_hi256 = [[0; 2]; 16];
+                self.ymm_hi = [0; 32];
+                // 0.80.0 真机核准：VZEROALL 清全部 32 个 ZMM[511:128] 与 xmm0..15，
+                // 保留 xmm16..31 低 128 位。
+                self.xmm[..16].fill(0);
+                self.zmm_hi256 = [[0; 2]; 32];
                 Exec::Normal
             }
             // VMOVDQA/U（6F/7F，pp=66/F3）：整 256 位搬移。
@@ -9978,6 +9977,21 @@ impl Cpu {
             return Some((reg, Operand::Reg(rm | if rex & 1 != 0 { 8 } else { 0 })));
         }
         Some((reg, self.ea_operand(c, rex, mod_, rm)?))
+    }
+
+    /// 0.80.0：EVEX 专用 ModRM 解码，寄存器号扩展到 0..31。
+    /// 真机核准：`reg = R̄' R̄ reg3`、`rm(mod=3) = X̄ B̄ rm3`；内存寻址与 legacy
+    /// 相同（GPR 0..15，`B̄` 扩 base、`X̄` 扩 SIB index）。
+    fn modrm_evex(&self, c: &mut Code<'_>, evex: EvexPrefix) -> Option<(u8, Operand)> {
+        let b = c.u8()?;
+        let mod_ = b >> 6;
+        let reg = (((evex.r_prime ^ 1) & 1) << 4) | (((evex.r ^ 1) & 1) << 3) | ((b >> 3) & 7);
+        let rm3 = b & 7;
+        if mod_ == 3 {
+            let rm = (((evex.x ^ 1) & 1) << 4) | (((evex.b ^ 1) & 1) << 3) | rm3;
+            return Some((reg, Operand::Reg(rm)));
+        }
+        Some((reg, self.ea_operand(c, evex.rex(), mod_, rm3)?))
     }
 
     /// 0.59.0：ModRM 的内存寻址部分（mod != 3），与 x87 专用解码共用。

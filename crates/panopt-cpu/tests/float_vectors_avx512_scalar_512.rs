@@ -307,11 +307,7 @@ fn evex_scalar_512_illegal_forms_fault_and_report() {
         ("L'L=11 #UD", evex(0xF1, 0x76, 0x68, 0x58, 0xC2)),
         ("map=0F38 #UD/未实现", evex(0xF2, 0x76, 0x48, 0x58, 0xC2)),
         ("op=0x51 未实现", evex(0xF1, 0x76, 0x48, 0x51, 0xC2)),
-        ("V'=0 合法超子集", evex(0xF1, 0x76, 0x40, 0x58, 0xC2)),
-        (
-            "P0≠0xF1 扩展寄存器合法超子集",
-            evex(0xE1, 0x76, 0x48, 0x58, 0xC2),
-        ),
+        // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除（见 ADR 0080）。
     ] {
         let (c, _, s) = run_with(&code, |c, _| c.regs[RSI] = DATA);
         assert!(matches!(s, Step::Fault(_)), "{name} 必须 Fault");

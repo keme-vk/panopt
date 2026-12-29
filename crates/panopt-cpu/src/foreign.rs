@@ -275,6 +275,19 @@ fn parse_state_fields(kv: &[&str]) -> Result<BackendState, String> {
         Some(v) => parse_zmm_list(v)?,
         None => [[0u128; 2]; 16],
     };
+    // 0.80.0：EVEX 扩展寄存器 xmm/ymm/zmm16..31，旧 PFBT v1 缺省视为全 0。
+    let xmm_ext = match opt_field(kv, "xmm16") {
+        Some(v) => parse_xmm_list(v)?,
+        None => [0u128; 16],
+    };
+    let ymm_ext = match opt_field(kv, "ymm16") {
+        Some(v) => parse_xmm_list(v)?,
+        None => [0u128; 16],
+    };
+    let zmm_ext = match opt_field(kv, "zmm16") {
+        Some(v) => parse_zmm_list(v)?,
+        None => [[0u128; 2]; 16],
+    };
     Ok(BackendState {
         regs,
         xmm,
@@ -282,6 +295,9 @@ fn parse_state_fields(kv: &[&str]) -> Result<BackendState, String> {
         vex_vvvv,
         kregs,
         zmm_hi256,
+        xmm_ext,
+        ymm_ext,
+        zmm_ext,
         rip,
         flags: parse_hex(field(kv, "flags")?)?,
         halted,
@@ -434,8 +450,36 @@ fn fmt_state(a: &BackendState) -> String {
         .map(|v| format!("{v:032x}"))
         .collect::<Vec<_>>()
         .join(",");
+    // 0.80.0：扩展寄存器全 0 时省略可选字段，保持既有 PFBT v1 轨迹字节级兼容。
+    let has_ext = a.xmm_ext.iter().any(|&v| v != 0)
+        || a.ymm_ext.iter().any(|&v| v != 0)
+        || a.zmm_ext.iter().any(|&h| h[0] != 0 || h[1] != 0);
+    let ext = if has_ext {
+        let xmm16 = a
+            .xmm_ext
+            .iter()
+            .map(|v| format!("{v:032x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ymm16 = a
+            .ymm_ext
+            .iter()
+            .map(|v| format!("{v:032x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let zmm16 = a
+            .zmm_ext
+            .iter()
+            .flat_map(|h| h.iter())
+            .map(|v| format!("{v:032x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" xmm16={xmm16} ymm16={ymm16} zmm16={zmm16}")
+    } else {
+        String::new()
+    };
     format!(
-        "regs={} xmm={} ymm={} zmm={} vvvv={:#x} k={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc=",
+        "regs={} xmm={} ymm={} zmm={} vvvv={:#x} k={} rip={:#x} flags={:#x} halted={} rdtsc={:#x} cpuid={} pages={} heap={:#x} mapped={:#x} wx= smc={}",
         regs,
         xmm,
         ymm,
@@ -449,7 +493,8 @@ fn fmt_state(a: &BackendState) -> String {
         cpuid,
         fmt_pages(&a.mem.pages),
         a.mem.heap_used,
-        a.mem.mapped_bytes
+        a.mem.mapped_bytes,
+        ext
     )
 }
 

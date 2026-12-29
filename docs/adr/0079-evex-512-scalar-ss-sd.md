@@ -40,5 +40,5 @@ GNU as 2.42 / objdump 核准关键编码（注意 GAS 2.42 不接受 `vaddss zmm
 
 ## 5. 边界与结论
 
-- **WP3.7 整体仍未达成**：EVEX 扩展寄存器 xmm16..31/ymm16..31/zmm16..31（`P0≠0xF1`、`V'=0`）、EVEX 整数/洗牌/转换（map=0F38/0F3A）、EVEX `VSQRT*`（`0x51`）与 x87 超越函数/控制指令均未实现；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
+- **WP3.7 整体仍未达成**：EVEX 整数/洗牌/转换（map=0F38/0F3A）、EVEX `VSQRT*`（`0x51`）、EVEX `{er}/{sae}` 与 x87 超越函数/控制指令均未实现（EVEX 扩展寄存器 xmm16..31/ymm16..31/zmm16..31 已在 0.80.0 落地，见 ADR 0080）；AVX 仍是 VEX 子集；FMA3 仅 XMM 与 YMM 打包形态。
 - 零外部 crate、零 `unsafe_code`、确定性、fail-closed、无 MXCSR 建模（固定 RNE / DAZ=0 / FTZ=0）、无异常向量/IDT 建模、M3 3/8、AC-11 ⚠️ 均延续；无新增已发布缺陷，REG 仍 16 条。

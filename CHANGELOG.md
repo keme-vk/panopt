@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.79.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.80.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,24 @@
 
 
 
+
+## [0.80.0] · 2026-12-29 · EVEX 扩展寄存器 xmm/ymm/zmm16..31 + FVECT25 期望值表
+
+### 1. 指令与语义（ADR 0080）
+- `Cpu.xmm`/`ymm_hi`/`zmm_hi256` 扩到 **32 项**；`EvexPrefix::vvvv_full()` 与 `Cpu::modrm_evex()` 真机核准映射：`ModRM.reg=R̄' R̄ reg3`、`ModRM.rm(mod=3)=X̄ B̄ rm3`、`vvvv=V̄' vvvv4`，覆盖 0..31；内存寻址仍按 GPR 0..15，`exec_evex` 移除 `P0≠0xF1` 与 `V'=0` 拒绝。
+- 真机核准 `VZEROUPPER` 清全部 32 个 ZMM[511:128] 保留全部 XMM[127:0]；`VZEROALL` 清全部 ZMM[511:128] 与 xmm0..15，但**保留 xmm16..31 低 128 位**。
+- `BackendState` 新增 `xmm_ext`/`ymm_ext`/`zmm_ext` 逐位纳入严格档/语义档比较；PFBT v1 新增可选 `xmm16=`/`ymm16=`/`zmm16=`（缺省全 0、全 0 时省略，向后兼容）。
+
+### 2. FVECT25 期望值表（`PANOPT-FVECT25`）
+- 600 行（24 形态 × 25 行，6 opcode × 32/64 × 打包/标量，`L'L=10`），digest **`0x5bfaf32923dac7f4`**，行格式 `op|mode|dst|vvvv|rm|kind|dst_in|vvvv_in|rm_in|mem|aaa|kmask|z|expect|flags`；独立 Python 精确有理数语义模型 `--verify bad=0`；32 寄存器独立 `.s` 精确编码真机探针 `--host-probe checked 600 bad 0`（2176 字节 state + 64 字节守卫页数据区，逐行核对 zmm0..31、k0..k7、内存与 EFLAGS）。
+
+### 3. 测试与差分
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_ext_regs.rs` 4 条 + `opcode_coverage` 242→**244**（+2），同步移除旧「`P0≠0xF1`/`V'=0` 合法超子集」负例；全量 debug / release 各 884→**892**。
+- 差分 case 136→**137**（`avx512_ext_regs`：1991 字节代码、24 个输出块）+ d48 两条（`differential::` 101→**103**）；`cpu-diff --verbose` `cases:137 steps:4315 diffs:0 equal:true`；`--inject` `diffs:5096 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 26→**27**（`skipped 27 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT25、ADR 0057..0080）。
+
+### 4. 发布
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.79.0→**0.80.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.79.0] · 2026-12-29 · EVEX.256/512 标量 SS/SD（L'L=01/10）+ FVECT24 期望值表
 

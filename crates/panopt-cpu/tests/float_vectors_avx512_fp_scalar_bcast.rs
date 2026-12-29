@@ -378,11 +378,7 @@ fn avx512_fp_scalar_bcast_illegal_and_out_of_scope_forms_fault_and_record() {
             "标量 L'L=01 且 z=1 aaa=0 真机 #UD",
             evex(0xF1, scalar_p1, 0x88, 0x58, 0x06, None),
         ),
-        ("V'=0", evex(0xF1, base_p1, 0x00, 0x58, 0x06, None)),
-        (
-            "P0≠0xF1 寄存器扩展",
-            evex(0xE1, base_p1, 0x08, 0x58, 0x06, None),
-        ),
+        // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除（见 ADR 0080）。
         ("map=0F38", evex(0xF2, base_p1, 0x08, 0x58, 0x06, None)),
         (
             "op=0x51 未实现",

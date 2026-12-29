@@ -6801,14 +6801,7 @@ fn evex_avx512_fp_arith_unsupported_forms_are_reported() {
             vec![0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2, 0xF4],
             "标量 pp=2 且 b=1 真机 #UD",
         ),
-        (
-            vec![0x62, 0xF1, 0x74, 0x00, 0x58, 0xC2, 0xF4],
-            "V'=0 未实现",
-        ),
-        (
-            vec![0x62, 0xE1, 0x74, 0x08, 0x58, 0xC2, 0xF4],
-            "P0≠F1 扩展未实现",
-        ),
+        // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除。
         (
             vec![0x62, 0xF2, 0x74, 0x08, 0x58, 0xC2, 0xF4],
             "map=0F38 未实现",
@@ -7380,14 +7373,7 @@ fn evex_zmm_fp_arith_illegal_forms_are_reported() {
             vec![0x62, 0xF1, 0x76, 0xC8, 0x58, 0xC2, 0xF4],
             "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
         ),
-        (
-            vec![0x62, 0xF1, 0x74, 0x40, 0x58, 0xC2, 0xF4],
-            "V'=0 合法超子集",
-        ),
-        (
-            vec![0x62, 0xE1, 0x74, 0x48, 0x58, 0xC2, 0xF4],
-            "P0≠0xF1 扩展寄存器合法超子集",
-        ),
+        // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除。
         (
             vec![0x62, 0xF1, 0x74, 0x48, 0x51, 0xC2, 0xF4],
             "op=0x51 未实现",
@@ -7484,14 +7470,7 @@ fn evex_scalar_512_illegal_and_out_of_scope_are_reported() {
             vec![0x62, 0xF1, 0x76, 0x58, 0x06, 0xF4],
             "标量 b=1 内存源真机 #UD",
         ),
-        (
-            vec![0x62, 0xF1, 0x76, 0x40, 0x58, 0xC2, 0xF4],
-            "标量 V'=0 合法超子集",
-        ),
-        (
-            vec![0x62, 0xE1, 0x76, 0x48, 0x58, 0xC2, 0xF4],
-            "标量 P0≠0xF1 扩展寄存器合法超子集",
-        ),
+        // 0.80.0：标量 V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除。
         (
             vec![0x62, 0xF1, 0x76, 0x48, 0x51, 0xC2, 0xF4],
             "op=0x51 未实现",
@@ -7504,4 +7483,95 @@ fn evex_scalar_512_illegal_and_out_of_scope_are_reported() {
             "{label} 必须进 unsupported_opcodes 报表"
         );
     }
+}
+
+#[test]
+fn evex_ext_regs_semantic_anchors() {
+    // 0.80.0：EVEX 32 寄存器扩展（ADR 0080 / FVECT25）。
+    // 62 A1 76 40 58 C2 = vaddss xmm16, xmm17, xmm18（L'L=10，V'=0，X̄=0）
+    let one = 1.0f32.to_bits() as u128;
+    let two = 2.0f32.to_bits() as u128;
+    let three = 3.0f32.to_bits() as u128;
+    let full = 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0u128;
+    let (c, _, s) = run_with(&[0x62, 0xA1, 0x76, 0x40, 0x58, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[16] = full;
+        c_.ymm_hi[16] = full;
+        c_.zmm_hi256[16] = [full, full];
+        c_.xmm[17] = one | (full & !((1u128 << 32) - 1));
+        c_.ymm_hi[17] = full;
+        c_.xmm[18] = two;
+    });
+    halted(&s, "VADDSS xmm16,xmm17,xmm18");
+    assert_eq!(c.xmm[16], three | (full & !((1u128 << 32) - 1)));
+    assert_eq!(c.ymm_hi[16], 0);
+    assert_eq!(c.zmm_hi256[16], [0; 2]);
+    assert_eq!(c.ymm_hi[17], full, "第一源高半不改写");
+
+    // 62 71 74 59 58 06 = vaddps zmm8{k1}, zmm1, DWORD BCST [rsi]（R̄=0→+8、b=1 广播）
+    let data = [0x00, 0x00, 0x80, 0x3F];
+    let one_u32 = one as u32;
+    let all_one = ((one_u32 as u128) << 96)
+        | ((one_u32 as u128) << 64)
+        | ((one_u32 as u128) << 32)
+        | (one_u32 as u128);
+    let (c, _, s) = run_with(&[0x62, 0x71, 0x74, 0x59, 0x58, 0x06, 0xF4], |c_, m_| {
+        c_.kregs[1] = 0x0000_FFFF;
+        c_.xmm[1] = all_one;
+        c_.xmm[8] = full;
+        m_.write(0x9000, &data).unwrap();
+    });
+    halted(&s, "VADDPS zmm8{k1},zmm1,DWORD BCST [rsi]");
+    let two_u32 = two as u32;
+    let all_two = ((two_u32 as u128) << 96)
+        | ((two_u32 as u128) << 64)
+        | ((two_u32 as u128) << 32)
+        | (two_u32 as u128);
+    assert_eq!(c.xmm[8], all_two);
+    assert_eq!(c.ymm_hi[8], all_one, "广播 1.0 + 第一源高 128 位 0");
+    assert_eq!(c.zmm_hi256[8], [all_one, all_one]);
+
+    // 62 61 FE 48 6F 06 = vmovdqu64 zmm24, ZMMWORD PTR [rsi]（R̄=0,R̄'=0→+16）
+    let buf = [0x5Au8; 64];
+    let (c, _, s) = run_with(&[0x62, 0x61, 0xFE, 0x48, 0x6F, 0x06, 0xF4], |c_, m_| {
+        c_.xmm[24] = full;
+        m_.write(0x9000, &buf).unwrap();
+    });
+    halted(&s, "VMOVDQU64 zmm24, [rsi]");
+    let half = u128::from_le_bytes([0x5A; 16]);
+    assert_eq!(c.xmm[24], half);
+    assert_eq!(c.ymm_hi[24], half);
+    assert_eq!(c.zmm_hi256[24], [half, half]);
+}
+
+#[test]
+fn evex_ext_regs_illegal_and_out_of_scope_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xE1, 0x76, 0x68, 0x58, 0xC2, 0xF4],
+            "扩展寄存器 + L'L=11 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xA1, 0x76, 0xC8, 0x58, 0xC2, 0xF4],
+            "扩展寄存器 + z=1 aaa=0 真机 #UD",
+        ),
+        (
+            vec![0x62, 0xF2, 0x76, 0x48, 0x58, 0xC2, 0xF4],
+            "扩展寄存器 + map=0F38 未实现",
+        ),
+        (
+            vec![0x62, 0xA1, 0x76, 0x50, 0x58, 0xC2, 0xF4],
+            "标量 b=1 寄存器源 {ru-sae} 合法超子集",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(
+            !c.unsupported_opcodes.is_empty(),
+            "{label} 必须进 unsupported_opcodes 报表"
+        );
+    }
+    // REX 前缀在 EVEX 前 → #UD，不进报表
+    let (c, _, s) = run(&[0x48, 0x62, 0xA1, 0x76, 0x40, 0x58, 0xC2, 0xF4]);
+    assert!(matches!(s, Step::Fault(_)));
+    assert!(c.unsupported_opcodes.is_empty());
 }
