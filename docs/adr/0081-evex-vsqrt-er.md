@@ -48,3 +48,4 @@
 - `panopt version` = `panopt 0.81.0 · PANOPT/百眼`；`release --verify --manifest release/PANOPT-REL1.json` → `ok:true golden_digest=0x34c07b816b4d3943 samples=12 abi_version=0x000100`。
 - `cpu-diff --verbose` → `cases:138 steps:4571 diffs:0 equal:true`；`--inject` → `cases:138 steps:4571 diffs:5619 equal:false`；`--emit-foreign` → 138 `CASE ` 行。
 - Unicorn 离线桥写出 `110 cases, 1059400 bytes`（`skipped 28 unicorn-unsupported`）；语义档 `--foreign` → `cases:110 steps:884 diffs:0 equal:true`；严格档 `--classify` → `total=3990 known_noise=3990 needs_review=0 accepted=true`；YAML `jobs=7`。
+- 首次 CI run `52451921163`（`3d301fa`）：8/10 job success，`发布构建与 golden 回放（macos-latest）` 排队约 15m 后 cancelled、`三平台发布清单交叉核对` skipped；PAT 无 `actions:write`，定向 rerun 返回 403，故以本补记提交触发新 run 复核 macOS runner 终态。
