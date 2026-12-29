@@ -1140,6 +1140,131 @@ impl Cpu {
         }
     }
 
+    /// 0.81.0：精确整数平方根 + 4 种静态舍入模式（RNE/RD/RU/RZ），用于 EVEX
+    /// `VSQRT*` 与 `{er}/{sae}`。不依赖宿主浮点舍入模式（无 MXCSR 建模）。
+    fn bit_length_u128(v: u128) -> i32 {
+        (128 - v.leading_zeros()) as i32
+    }
+
+    fn isqrt_u128(n: u128) -> u128 {
+        if n == 0 {
+            return 0;
+        }
+        let mut x = 1u128 << (128 - n.leading_zeros()).div_ceil(2);
+        loop {
+            let next = (x + n / x) >> 1;
+            if next >= x {
+                break;
+            }
+            x = next;
+        }
+        while x.checked_mul(x).map_or(true, |sq| sq > n) {
+            x -= 1;
+        }
+        x
+    }
+
+    fn fp_sqrt_rounded(bits: u8, src: u64, rc: u8) -> u64 {
+        let (exp_bits, frac_bits, bias, ind, inf_bits, max_bits) = if bits == 32 {
+            (
+                8u8,
+                23u8,
+                127i32,
+                0xffc0_0000u64,
+                0x7f80_0000u64,
+                0x7f7f_ffffu64,
+            )
+        } else {
+            (
+                11u8,
+                52u8,
+                1023i32,
+                0xfff8_0000_0000_0000u64,
+                0x7ff0_0000_0000_0000u64,
+                0x7fef_ffff_ffff_ffffu64,
+            )
+        };
+        let exp_max = ((1u32 << exp_bits) - 1) as u64;
+        let frac_mask = (1u64 << frac_bits) - 1;
+        let exp = (src >> frac_bits) & exp_max;
+        let frac = src & frac_mask;
+        if exp == exp_max && frac != 0 {
+            return src | (1u64 << (frac_bits - 1));
+        }
+        if exp == 0 && frac == 0 {
+            return src;
+        }
+        if (src >> (bits - 1)) != 0 {
+            return ind;
+        }
+        if exp == exp_max {
+            return src;
+        }
+        let (sig, e2) = if exp == 0 {
+            (frac as u128, 1 - bias - frac_bits as i32)
+        } else {
+            (
+                ((1u64 << frac_bits) | frac) as u128,
+                exp as i32 - bias - frac_bits as i32,
+            )
+        };
+        let k = e2 - (e2 & 1);
+        let m = sig << (e2 - k);
+        let p = frac_bits as i32 + 1;
+        let mut s = (2 * p + 1 - Self::bit_length_u128(m) + 1) / 2;
+        let (t, q) = loop {
+            let t = m << (2 * s);
+            let q = Self::isqrt_u128(t);
+            let bl = Self::bit_length_u128(q);
+            if bl == p + 1 {
+                break (t, q);
+            }
+            s += if bl < p + 1 { 1 } else { -1 };
+        };
+        let qs = q >> 1;
+        let exact = (q & 1) == 0 && (t - q * q) == 0;
+        let mid_sq = (2 * qs + 1) * (2 * qs + 1);
+        let mut qs = qs;
+        if !exact {
+            match rc {
+                1 | 3 => {}
+                2 => qs += 1,
+                _ => {
+                    if t > mid_sq || (t == mid_sq && (qs & 1) == 1) {
+                        qs += 1;
+                    }
+                }
+            }
+        }
+        let mut e = (k / 2 - s + 1) + frac_bits as i32;
+        if Self::bit_length_u128(qs) > p {
+            qs >>= 1;
+            e += 1;
+        }
+        let biased_e = e + bias;
+        if biased_e >= (1i32 << exp_bits) {
+            return if rc == 1 || rc == 3 {
+                max_bits
+            } else {
+                inf_bits
+            };
+        }
+        if biased_e >= 1 {
+            return ((biased_e as u64) << frac_bits) | (qs as u64 & frac_mask);
+        }
+        let shift = (bias + frac_bits as i32 - biased_e) as u32;
+        let div = 1u128 << shift;
+        let mut v = (qs / div) as u64;
+        let rem = qs % div;
+        if rem != 0 {
+            let half = div >> 1;
+            if rc == 2 || (rc == 0 && (rem > half || (rem == half && (v & 1) == 1))) {
+                v += 1;
+            }
+        }
+        v
+    }
+
     /// ADDSS/ADDSD/SUBSS/SUBSD/MULSS/MULSD/DIVSS/DIVSD/SQRTSS/SQRTSD。
     /// 用 f32/f64 的 IEEE-754 语义（RNE）运算，结果位模式写回低 lane，高位保留。
     fn exec_xmm_scalar_arith(
@@ -2239,11 +2364,11 @@ impl Cpu {
         if evex.map != 1 {
             return reject(self, format!("EVEX map={} 非 0F（#UD / 未实现）", evex.map));
         }
-        if evex.ll == 3 {
-            return reject(self, "EVEX L'L=11 保留形态（#UD）".into());
-        }
         if evex.z && evex.aaa == 0 {
             return reject(self, "EVEX z=1 且 aaa=0 非法（#UD）".into());
+        }
+        if op2 == 0x51 {
+            return self.exec_evex_sqrt(evex, op2, c, mem, start);
         }
         if matches!(op2, 0x6f | 0x7f) {
             return self.exec_evex_mov(evex, op2, c, mem, start);
@@ -2275,6 +2400,147 @@ impl Cpu {
         self.exec_evex_fp_arith(evex, op2, c, mem, start, bits, kind, is_max, scalar)
     }
 
+    /// 0.81.0：EVEX `VSQRTPS/PD/SS/SD`（`0x51`）+ `{er}/{sae}` 静态舍入模式。
+    ///
+    /// 真机 AMD EPYC 9K65 / objdump 2.42 / FVECT26 600 行核准：
+    /// - `pp/W` = PS(0,0)/PD(1,1)/SS(2,0)/SD(3,1)；打包单源要求 `vvvv_full()==31`。
+    /// - `b=1` 且寄存器源 → `{er}/{sae}`：L'L 重解释为舍入模式（0=RNE/sae、
+    ///   1=RD、2=RU、3=RZ），打包形态强制 512 位 ZMM；`aaa` 仍为写掩码。
+    /// - `b=0` 普通形态（L'L=0/1/2 为长度，RNE）；`b=1` 内存源为打包广播或
+    ///   标量 #UD；`L'L=3` 非 `{er}` 形态 #UD；`z=1 且 aaa=0` #UD。
+    /// - 标量仅低 32/64 位受 `k[aaa]` bit0 合并/归零控制，XMM[127:bits] 恒取自
+    ///   第一源（EVEX.vvvv），ZMM[511:128] 清零、EFLAGS 保持。
+    fn exec_evex_sqrt(
+        &mut self,
+        evex: EvexPrefix,
+        op2: u8,
+        c: &mut Code<'_>,
+        mem: &mut GuestMemory,
+        start: u64,
+    ) -> Exec {
+        let reject = |cpu: &mut Self, msg: String| -> Exec {
+            cpu.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            Exec::Fault(msg)
+        };
+        let (bits, scalar) = match (evex.pp, evex.w) {
+            (0, false) => (32u8, false),
+            (1, true) => (64u8, false),
+            (2, false) => (32u8, true),
+            (3, true) => (64u8, true),
+            _ => {
+                return reject(
+                    self,
+                    format!(
+                        "EVEX 0F {op2:02X} pp={} W={} 非 PS/PD/SS/SD 组合（#UD）",
+                        evex.pp, evex.w as u8
+                    ),
+                )
+            }
+        };
+        let (reg, rm) = match self.modrm_evex(c, evex) {
+            Some(v) => v,
+            None => return Exec::Fault("EVEX VSQRT ModRM 截断".into()),
+        };
+        let reg_src = matches!(rm, Operand::Reg(_));
+        if scalar && evex.bcast && !reg_src {
+            return reject(self, "EVEX VSQRT 标量 b=1 内存源非法（#UD）".into());
+        }
+        let er = evex.bcast && reg_src;
+        let eff_ll = if er {
+            2u8
+        } else if evex.ll == 3 {
+            return reject(self, "EVEX VSQRT L'L=11 非 {er} 形态（#UD）".into());
+        } else {
+            evex.ll
+        };
+        if !scalar && (!evex.vp || evex.vvvv_full() != 0) {
+            return reject(
+                self,
+                "EVEX VSQRT 打包形态 V'≠1 或 vvvv≠1111b 非法（#UD）".into(),
+            );
+        }
+        let rc = if er { evex.ll } else { 0u8 };
+        let kbits = if evex.aaa == 0 {
+            u64::MAX
+        } else {
+            self.kregs[evex.aaa as usize]
+        };
+        let rip_next = start.wrapping_add(c.p as u64);
+        let mask = Self::xmm_lane_mask(bits as u32);
+        if scalar {
+            let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let lo = if kbits & 1 != 0 {
+                Self::fp_sqrt_rounded(bits, b & (mask as u64), rc)
+            } else if evex.z {
+                0
+            } else {
+                (self.xmm[reg as usize] & mask) as u64
+            };
+            let vv = evex.vvvv_full() as usize;
+            self.xmm[reg as usize] = (self.xmm[vv] & (u128::MAX ^ mask)) | (lo as u128);
+            self.ymm_hi[reg as usize] = 0;
+            self.zmm_hi256[reg as usize] = [0; 2];
+            return Exec::Normal;
+        }
+        let rhs: [u128; 4] = if evex.bcast && !reg_src {
+            let b = match self.read_evex_narrow(mem, &rm, rip_next, bits as usize / 8) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            };
+            let mut v = 0u128;
+            for i in 0..(128 / bits as usize) {
+                v |= (b as u128) << (i * bits as usize);
+            }
+            [v; 4]
+        } else if eff_ll == 0 {
+            match self.read_xmm(mem, &rm, rip_next) {
+                Ok(v) => [v, 0, 0, 0],
+                Err(e) => return Exec::Fault(e),
+            }
+        } else if eff_ll == 1 {
+            match self.read_ymm(mem, &rm, rip_next) {
+                Ok(v) => [v.0, v.1, 0, 0],
+                Err(e) => return Exec::Fault(e),
+            }
+        } else {
+            match self.read_zmm(mem, &rm, rip_next) {
+                Ok(v) => v,
+                Err(e) => return Exec::Fault(e),
+            }
+        };
+        let lanes = if bits == 32 { 4 } else { 2 };
+        let mut halves = [0u128; 4];
+        for (h, hslot) in halves.iter_mut().enumerate().take(1usize << eff_ll) {
+            let src = rhs[h];
+            let old = self.zmm_halves(reg as usize)[h];
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let shift = i * bits as usize;
+                let enabled = (kbits >> (h * lanes + i)) & 1 != 0;
+                let r = if enabled {
+                    Self::fp_sqrt_rounded(bits, ((src >> shift) & mask) as u64, rc)
+                } else if evex.z {
+                    0
+                } else {
+                    ((old >> shift) & mask) as u64
+                };
+                out |= (r as u128) << shift;
+            }
+            *hslot = out;
+        }
+        self.xmm[reg as usize] = halves[0];
+        self.ymm_hi[reg as usize] = if eff_ll == 0 { 0 } else { halves[1] };
+        self.zmm_hi256[reg as usize] = if eff_ll == 2 {
+            [halves[2], halves[3]]
+        } else {
+            [0; 2]
+        };
+        Exec::Normal
+    }
+
     /// 0.78.0：EVEX.512 `VMOVDQU64` 加载/存储（`0x6F`/`0x7F`，仅 `pp=2,W=1`）。
     ///
     /// 真机标定（AMD EPYC 9K65 / GNU as 2.42）：`P1=0xFE`、
@@ -2295,6 +2561,9 @@ impl Cpu {
             cpu.unsupported_opcodes.insert(0x0f00 | op2 as u16);
             Exec::Fault(msg)
         };
+        if evex.ll == 3 {
+            return reject(self, "EVEX L'L=11 保留形态（#UD）".into());
+        }
         if evex.pp != 2 || !evex.w {
             return reject(self, format!("EVEX 0F {op2:02X} 仅 pp=2 W=1 合法（#UD）"));
         }
@@ -2447,6 +2716,10 @@ impl Cpu {
         is_max: bool,
         scalar: bool,
     ) -> Exec {
+        if evex.ll == 3 {
+            self.unsupported_opcodes.insert(0x0f00 | op2 as u16);
+            return Exec::Fault("EVEX L'L=11 保留形态（#UD）".into());
+        }
         let (reg, rm) = match self.modrm_evex(c, evex) {
             Some(v) => v,
             None => return Exec::Fault("EVEX 浮点 ModRM 截断".into()),

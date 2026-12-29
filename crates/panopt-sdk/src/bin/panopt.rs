@@ -2319,7 +2319,8 @@ mod tests {
         // 0.72.0：case 扩到 129（+ avx512_fp_arith 覆盖 EVEX/AVX-512 128/256 位打包浮点算术）。
         // 0.75.0：case 扩到 132（+ avx512_opmask_logic 覆盖 AVX-512 opmask 逻辑/测试族）。
         // 0.80.0：case 扩到 137（+ avx512_ext_regs 覆盖 EVEX 扩展寄存器 xmm/ymm/zmm16..31）。
-        assert_eq!(pfbt.matches("\nCASE ").count(), 137);
+        // 0.81.0：case 扩到 138（+ avx512_sqrt_er 覆盖 EVEX VSQRT* 与 {er}/{sae} 静态舍入）。
+        assert_eq!(pfbt.matches("\nCASE ").count(), 138);
 
         let clean = cpu_diff_foreign_json(&pfbt, false, false, 256).expect("PFBT 往返必须可导入");
         assert!(clean.contains("\"diffs\":0,\"equal\":true,\"reports\":"));

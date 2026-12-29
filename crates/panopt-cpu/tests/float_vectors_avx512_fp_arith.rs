@@ -339,10 +339,7 @@ fn avx512_fp_arith_illegal_and_out_of_scope_forms_fault_and_record() {
             "标量 pp=2 且 b=1 真机 #UD",
             evex(0xF1, p1_for(32) | 0x02, 0x18, 0x58, 0x06, None),
         ),
-        (
-            "op=0x51 未实现",
-            evex(0xF1, base_p1, 0x08, 0x51, 0x06, None),
-        ),
+        // 0.81.0：op=0x51（EVEX VSQRT* + {er}/{sae}）已实现，旧负例移除（见 ADR 0081 / FVECT26）。
         ("REX 前缀在 EVEX 前", {
             let mut v = vec![0x48];
             v.extend(evex(0xF1, base_p1, 0x08, 0x58, 0x06, None));

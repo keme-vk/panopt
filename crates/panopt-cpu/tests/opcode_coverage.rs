@@ -7374,10 +7374,7 @@ fn evex_zmm_fp_arith_illegal_forms_are_reported() {
             "标量 L'L=10 且 z=1 aaa=0 真机 #UD",
         ),
         // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除。
-        (
-            vec![0x62, 0xF1, 0x74, 0x48, 0x51, 0xC2, 0xF4],
-            "op=0x51 未实现",
-        ),
+        // 0.81.0：op=0x51（EVEX VSQRT* + {er}/{sae}）已实现，旧负例移除（见 ADR 0081 / FVECT26）。
     ] {
         let (c, _, s) = run(&code);
         assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
@@ -7471,10 +7468,7 @@ fn evex_scalar_512_illegal_and_out_of_scope_are_reported() {
             "标量 b=1 内存源真机 #UD",
         ),
         // 0.80.0：标量 V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除。
-        (
-            vec![0x62, 0xF1, 0x76, 0x48, 0x51, 0xC2, 0xF4],
-            "op=0x51 未实现",
-        ),
+        // 0.81.0：op=0x51（EVEX VSQRT* + {er}/{sae}）已实现，旧负例移除（见 ADR 0081 / FVECT26）。
     ] {
         let (c, _, s) = run(&code);
         assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
@@ -7574,4 +7568,84 @@ fn evex_ext_regs_illegal_and_out_of_scope_are_reported() {
     let (c, _, s) = run(&[0x48, 0x62, 0xA1, 0x76, 0x40, 0x58, 0xC2, 0xF4]);
     assert!(matches!(s, Step::Fault(_)));
     assert!(c.unsupported_opcodes.is_empty());
+}
+
+#[test]
+fn evex_sqrt_er_semantic_anchors() {
+    // 0.81.0：EVEX VSQRT*（0x51）+ {er}/{sae}（ADR 0081 / FVECT26）。
+    let two = 2.0f64.to_bits() as u128;
+    let full = 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0u128;
+
+    // 62 F1 EF (38/58/78) 51 C1 = vsqrtsd xmm0,xmm2,xmm1{rn/rd/ru/rz-sae}
+    for (ll, want) in [
+        (0u8, 0x3FF6_A09E_667F_3BCDu64),
+        (1, 0x3FF6_A09E_667F_3BCC),
+        (2, 0x3FF6_A09E_667F_3BCD),
+        (3, 0x3FF6_A09E_667F_3BCC),
+    ] {
+        let code = [0x62, 0xF1, 0xEF, (ll << 5) | 0x18, 0x51, 0xC1, 0xF4];
+        let (c, _, s) = run_with(&code, |c_, _| {
+            c_.xmm[1] = two;
+            c_.xmm[2] = full;
+        });
+        halted(&s, "VSQRTSD {er}");
+        assert_eq!(c.xmm[0] as u64, want, "vsqrtsd {{er}} ll={ll}");
+        assert_eq!(c.xmm[0] >> 64, full >> 64, "XMM[127:64] 取自第一源");
+        assert_eq!(c.ymm_hi[0], 0);
+        assert_eq!(c.zmm_hi256[0], [0; 2]);
+    }
+    // 62 F1 FD 38 51 C2 = vsqrtpd zmm0,zmm2{rd-sae}（强制 512 位）
+    let (c, _, s) = run_with(&[0x62, 0xF1, 0xFD, 0x38, 0x51, 0xC2, 0xF4], |c_, _| {
+        let v = two | (two << 64);
+        c_.xmm[2] = v;
+        c_.ymm_hi[2] = v;
+        c_.zmm_hi256[2] = [v, v];
+    });
+    halted(&s, "VSQRTPD {rd-sae}");
+    let v = 0x3FF6_A09E_667F_3BCCu128 | (0x3FF6_A09E_667F_3BCCu128 << 64);
+    assert_eq!(
+        [c.xmm[0], c.ymm_hi[0], c.zmm_hi256[0][0], c.zmm_hi256[0][1]],
+        [v; 4]
+    );
+}
+
+#[test]
+fn evex_sqrt_er_illegal_and_out_of_scope_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF1, 0x7C, 0x68, 0x51, 0xC2, 0xF4],
+            "打包 L'L=11 非 {er} #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0xC8, 0x51, 0xC2, 0xF4],
+            "z=1 aaa=0 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0xF6, 0x48, 0x51, 0xC2, 0xF4],
+            "pp=2 W=1 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x74, 0x40, 0x51, 0xC2, 0xF4],
+            "打包 V'=0 #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x6C, 0x48, 0x51, 0xC2, 0xF4],
+            "打包 vvvv≠1111b #UD",
+        ),
+        (
+            vec![0x62, 0xF1, 0x76, 0x58, 0x51, 0x06, 0xF4],
+            "标量 b=1 内存源 #UD",
+        ),
+        (
+            vec![0x62, 0xF2, 0x7C, 0x48, 0x51, 0xC2, 0xF4],
+            "map=0F38 未实现",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(!c.unsupported_opcodes.is_empty(), "{label} 必须进报表");
+    }
+    let (c, _, s) = run(&[0x48, 0x62, 0xF1, 0x7C, 0x38, 0x51, 0xC2, 0xF4]);
+    assert!(matches!(s, Step::Fault(_)));
+    assert!(c.unsupported_opcodes.is_empty(), "REX+EVEX #UD 不进报表");
 }

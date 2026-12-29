@@ -380,10 +380,7 @@ fn avx512_fp_scalar_bcast_illegal_and_out_of_scope_forms_fault_and_record() {
         ),
         // 0.80.0：V'=0 / P0≠0xF1 扩展寄存器已实现，旧负例移除（见 ADR 0080）。
         ("map=0F38", evex(0xF2, base_p1, 0x08, 0x58, 0x06, None)),
-        (
-            "op=0x51 未实现",
-            evex(0xF1, base_p1, 0x08, 0x51, 0x06, None),
-        ),
+        // 0.81.0：op=0x51（EVEX VSQRT* + {er}/{sae}）已实现，旧负例移除（见 ADR 0081 / FVECT26）。
         ("REX 前缀在 EVEX 前", {
             let mut v = vec![0x48];
             v.extend(evex(0xF1, base_p1, 0x08, 0x58, 0x06, None));

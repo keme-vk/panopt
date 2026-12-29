@@ -136,6 +136,9 @@ UNICORN_UNSUPPORTED_CASES = frozenset(
         # 0.80.0：EVEX 扩展寄存器 xmm/ymm/zmm16..31 → Unicorn 2.1.4 不支持 EVEX；
         # 正确性由 PANOPT-FVECT25（600 行）+ 真机精确编码探针锚定。
         "avx512_ext_regs",
+        # 0.81.0：EVEX VSQRT* 与 {er}/{sae} 静态舍入 → Unicorn 2.1.4 不支持 EVEX；
+        # 正确性由 PANOPT-FVECT26（600 行）+ 真机精确编码探针锚定。
+        "avx512_sqrt_er",
     }
 )
 REGS = [

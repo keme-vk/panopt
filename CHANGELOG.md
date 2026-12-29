@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.80.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.81.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,24 @@
 
 
 
+
+## [0.81.0] · 2026-12-29 · EVEX `VSQRT*`（`0x51`）+ `{er}/{sae}` 静态舍入 + FVECT26 期望值表
+
+### 1. 指令与语义（ADR 0081）
+- `exec_evex` 将 `op2=0x51` 分派到新增 `exec_evex_sqrt`，真机核准 `pp/W` = PS(0,0)/PD(1,1)/SS(2,0)/SD(3,1)；打包单源要求 `V'=1` 且 `vvvv=1111b`，否则 #UD。
+- `EVEX.b=1` 且寄存器源 → `{er}/{sae}`：`L'L` 重解释为舍入模式（00=RNE/sae、01=RD、10=RU、11=RZ），打包形态强制 512 位 ZMM；`b=0` 的 `L'L=0/1/2` 为 128/256/512 位 RNE；`b=1` 内存源打包广播、标量 #UD；`L'L=3` 非 `{er}` 与 `z=1 且 aaa=0` 均 #UD。
+- 新增 `bit_length_u128`、`isqrt_u128`（牛顿迭代 + 精确收敛校正）与 `fp_sqrt_rounded(bits, src, rc)`：纯整数精确平方根 + 四种静态舍入，不依赖宿主浮点舍入模式、不引入 MXCSR 建模；标量仅低 32/64 位受 `k[aaa]` bit0 控制、XMM[127:bits] 取自第一源、ZMM[511:128] 清零，EFLAGS 保持。
+
+### 2. FVECT26 期望值表（`PANOPT-FVECT26`）
+- 600 行（24 形态 × 25 行，`PS`/`PD`/`SS`/`SD` 各 6 形态覆盖 `b=0 reg`/`b=0 mem`/`b=1 mem` 广播与 `{er}` RD/RU/RZ / RNE），digest **`0x8d566bd02dc5d70e`**，行格式 `op|mode|ll|b|dst|vvvv|rm|src|dst_in|vvvv_in|rm_in|mem|aaa|kmask|z|expect|flags`；独立 Python 精确有理数整数平方根 + 四种静态舍入模型 `--verify bad=0`；真机 `.s` 精确编码探针 `--host-probe checked 600 bad 0`（逐行核对 zmm0..31、k0..k7、64 字节内存与 EFLAGS）。
+
+### 3. 测试与差分
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_sqrt_er.rs` 4 条 + `opcode_coverage` 244→**246**（+2），同步移除 5 个旧测试文件与 `opcode_coverage` 中的旧「`op=0x51 未实现`」负例；全量 debug / release 各 892→**900**（48 suites）。
+- 差分 case 137→**138**（`avx512_sqrt_er`：1761 字节代码、24 个输出块）+ d48 两条（`differential::` 103→**105**）；`cpu-diff --verbose` `cases:138 steps:4571 diffs:0 equal:true`；`--inject` `diffs:5619 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 27→**28**（`skipped 28 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT26、ADR 0057..0081）。
+
+### 4. 发布
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.80.0→**0.81.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`。
 
 ## [0.80.0] · 2026-12-29 · EVEX 扩展寄存器 xmm/ymm/zmm16..31 + FVECT25 期望值表
 
