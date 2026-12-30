@@ -3,7 +3,7 @@
 > 版本策略：Rust API 走 semver；C ABI 独立 `PANOPT_ABI_VERSION`；事件/CAPE JSON 带
 > `schema_version`；规则集独立版本。破坏性变更升主版本。详见实施计划 §3.4。
 >
-> 当前 workspace 版本 **0.81.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
+> 当前 workspace 版本 **0.82.0**（`panopt version` 可见）；**C ABI 版本仍为 1.0.0**
 > （`panopt_version() == 0x000100`）—— 0.11.0 把高价值 ABI 调用从 `Observed` 升级为
 > `Emulated`，0.12.0 新增覆盖率缺口 Top-N 报表，0.13.0 扩展 ABI 识别面到
 > Windows 150 / Linux 105，0.14.0 新增 CPU 后端差分骨架，0.15.0 接入 PFBT v1 外部真后端
@@ -46,6 +46,24 @@
 
 
 
+
+## [0.82.0] · 2026-12-30 · EVEX map=0F38 `VSCALEF*`（`0x2C`/`0x2D`）+ `{er}/{sae}` 静态舍入 + FVECT27 期望值表
+
+### 1. 指令与语义（ADR 0082）
+- 先评估 `VRCP14*`/`VRSQRT14*` 倒数近似族：GAS/objdump 2.42 可汇编，但真机 SIGILL 矩阵不支持 `{sae}` 且结果为硬件特定近似值，放弃；改选 map=0F38 位精确可锚定族 `VSCALEFPS/PD/SS/SD`（`op=0x2C` 打包 / `0x2D` 标量）。
+- 真机 AMD EPYC 9K65 / GAS·objdump 核准：`map=0F38`（`P0=0xF2` 起）、`pp=1 (66)`、`P1 bit2=1`；三源为目的=`ModRM.reg`、第一源（被缩放值）=`vvvv_full()`（**`V'` 位在 `P2 bit3`**，不是 `P0 bit6`）、第二源（指数）=`ModRM.rm`；`b=1` 寄存器源 → `{er}/{sae}`，`L'L` 重解释为 RNE/RD/RU/RZ 且打包强制 512 位 ZMM，标量 LLIG；`b=0` 为 128/256/512 位固定 RNE；`b=1` 内存源打包广播、标量 #UD；`L'L=3` 非 `{er}` 与 `z=1 且 aaa=0` 均 #UD。
+- 新增 `decode_fp`、`floor_fp_exp`、`pack_scaled`、`scale_rounded(bits, a, b, rc) -> u64`：指数源按 **floor（向 -∞ 取整）** 转整数 `e`，对 `a * 2^e` 做纯整数精确有理数单次舍入（不依赖宿主浮点模式、不引入 MXCSR 动态建模）；特殊值优先级按 10×10 真机矩阵核准（`sNaN(a)` > `b=±Inf` > `a=qNaN` > `sNaN(b)` > `b=qNaN`）；标量高位 `[127:bits]` 恒取自第一源、ZMM[511:128] 清零、EFLAGS 保持。
+
+### 2. FVECT27 期望值表（`PANOPT-FVECT27`）
+- `differential/float_vectors_avx512_scalef_er.py|json` **600 行**（24 形态 × 25 行，4 精度/类型 × 6 编码形态覆盖 reg/mem/广播/RD/RU/RZ，RNE 由普通形态覆盖），digest **`0x308a74642f121eeb`**，行格式 `op|mode|ll|b|dst|vvvv|rm|src|dst_in|vvvv_in|rm_in|mem|aaa|kmask|z|expect|flags`；独立 Python 精确有理数模型 `--verify bad=0`，真机 `.s` 精确编码探针 `--host-probe checked 600 bad 0`；额外 4096 lane 随机/边界真机比对与 400 格特殊值矩阵逐位 0 差异。
+
+### 3. 测试与差分
+- 新增 `crates/panopt-cpu/tests/float_vectors_avx512_scalef_er.rs` 4 条 + `opcode_coverage` 246→**248**（+2）；全量 debug / release 各 900→**908**（54 suites）。
+- 差分 case 138→**139**（`avx512_scalef_er`：1931 字节代码、24 个输出块）+ d49 两条（`differential::` 105→**107**）；`cpu-diff --verbose` `cases:139 steps:4827 diffs:0 equal:true`；`--inject` `diffs:7151 equal:false`。
+- Unicorn 2.1.4 不支持 EVEX → 桥白名单 28→**29**（`skipped 29 unicorn-unsupported`），可运行 case 仍 110；语义档 `--foreign` `cases:110 steps:884 diffs:0 equal:true`，严格档 3990 全 KnownNoise；CI Gate 3h/5e 同步（FVECT10..FVECT27、ADR 0057..0082）。
+
+### 4. 发布
+- `Cargo.toml`/`Cargo.lock`/`release/PANOPT-REL1.json` 0.81.0→**0.82.0**；12 条 golden 零漂移；`panopt release --verify` → `ok:true`（`golden_digest=0x34c07b816b4d3943`，ABI `0x000100`）。
 
 ## [0.81.0] · 2026-12-29 · EVEX `VSQRT*`（`0x51`）+ `{er}/{sae}` 静态舍入 + FVECT26 期望值表
 

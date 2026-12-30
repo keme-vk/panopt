@@ -7649,3 +7649,78 @@ fn evex_sqrt_er_illegal_and_out_of_scope_are_reported() {
     assert!(matches!(s, Step::Fault(_)));
     assert!(c.unsupported_opcodes.is_empty(), "REX+EVEX #UD 不进报表");
 }
+
+#[test]
+fn evex_scalef_er_semantic_anchors() {
+    // 0.82.0：EVEX map=0F38 VSCALEF*（0x2C/0x2D）+ {er}/{sae}（ADR 0082 / FVECT27）。
+    // 62 F2 75 (08/28/48/68) 2C C2 = vscalefps zmm0,zmm2,zmm1{rn/rd/ru/rz-sae}
+    let a = [0x0080_0003u64, 0x8080_0003, 0x7F7F_FFFF, 0x3F80_0001];
+    let e = [0xBF80_0000u64, 0xBF80_0000, 0x3F80_0000, 0x3F00_0000];
+    let mut z1 = 0u128;
+    let mut z2 = 0u128;
+    for i in 0..4 {
+        z1 |= (a[i] as u128) << (i * 32);
+        z2 |= (e[i] as u128) << (i * 32);
+    }
+    for (ll, want) in [
+        (0u8, [0x0040_0002u64, 0x8040_0002, 0x7F80_0000, 0x3F80_0001]),
+        (1, [0x0040_0001, 0x8040_0002, 0x7F7F_FFFF, 0x3F80_0001]),
+        (2, [0x0040_0002, 0x8040_0001, 0x7F80_0000, 0x3F80_0001]),
+        (3, [0x0040_0001, 0x8040_0001, 0x7F7F_FFFF, 0x3F80_0001]),
+    ] {
+        let code = [0x62, 0xF2, 0x75, (ll << 5) | 0x18, 0x2C, 0xC2, 0xF4];
+        let (c, _, s) = run_with(&code, |c_, _| {
+            c_.xmm[1] = z1;
+            c_.xmm[2] = z2;
+        });
+        halted(&s, "VSCALEFPS {er}");
+        let lanes = [
+            (c.xmm[0] as u32) as u64,
+            ((c.xmm[0] >> 32) as u32) as u64,
+            ((c.xmm[0] >> 64) as u32) as u64,
+            ((c.xmm[0] >> 96) as u32) as u64,
+        ];
+        assert_eq!(lanes, want, "vscalefps {{er}} ll={ll} 舍入结果");
+    }
+    // 标量 floor 指数：指数源 -0.5（0xBF00_0000）→ floor=-1，0.25 * 2^-1 = 0.125。
+    // 62 F2 75 08 2D C1 = vscalefss xmm0,xmm1,xmm2
+    let (c, _, s) = run_with(&[0x62, 0xF2, 0x75, 0x08, 0x2D, 0xC2, 0xF4], |c_, _| {
+        c_.xmm[1] = 0x3E80_0000;
+        c_.xmm[2] = 0xBF00_0000;
+    });
+    halted(&s, "VSCALEFSS floor");
+    assert_eq!(c.xmm[0] as u32, 0x3E00_0000, "0.25 * 2^floor(-0.5) = 0.125");
+    assert_eq!(c.xmm[0] >> 64, 0);
+    assert_eq!(c.ymm_hi[0], 0);
+    assert_eq!(c.zmm_hi256[0], [0; 2]);
+}
+
+#[test]
+fn evex_scalef_er_illegal_and_out_of_scope_are_reported() {
+    for (code, label) in [
+        (
+            vec![0x62, 0xF2, 0x75, 0x68, 0x2C, 0xC2, 0xF4],
+            "打包 L'L=11 非 {er} #UD",
+        ),
+        (
+            vec![0x62, 0xF2, 0x75, 0xC8, 0x2D, 0xC2, 0xF4],
+            "z=1 aaa=0 #UD",
+        ),
+        (vec![0x62, 0xF2, 0x74, 0x48, 0x2C, 0xC2, 0xF4], "pp=0 #UD"),
+        (
+            vec![0x62, 0xF3, 0x75, 0x48, 0x2C, 0xC2, 0xF4],
+            "map=0F3A 未实现",
+        ),
+        (
+            vec![0x62, 0xF2, 0x75, 0x58, 0x2D, 0x06, 0xF4],
+            "标量 b=1 内存源 #UD",
+        ),
+    ] {
+        let (c, _, s) = run(&code);
+        assert!(matches!(s, Step::Fault(_)), "{label} 必须 Fault");
+        assert!(!c.unsupported_opcodes.is_empty(), "{label} 必须进报表");
+    }
+    let (c, _, s) = run(&[0x48, 0x62, 0xF2, 0x75, 0x38, 0x2C, 0xC2, 0xF4]);
+    assert!(matches!(s, Step::Fault(_)));
+    assert!(c.unsupported_opcodes.is_empty(), "REX+EVEX #UD 不进报表");
+}
