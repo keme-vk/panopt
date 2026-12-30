@@ -49,4 +49,4 @@
 - `panopt cpu-diff --verbose`：`cases:139 steps:4827 diffs:0 equal:true`；`--inject`：`diffs:7151 equal:false`；`emit-foreign` 路径断言 139 条 `CASE ` 行 ✅。
 - `python3 differential/unicorn_bridge.py`：`110 cases, 1059400 bytes (skipped 29 unicorn-unsupported)`；`cpu-diff --foreign`：`cases:110 steps:884 diffs:0 equal:true`；`--classify`：`total:3990 known_noise:3990 needs_review:0 accepted:true` ✅。
 - FVECT1..FVECT27 全 24 张表 `--verify` 全 `bad=0`；FVECT27 `--host-probe checked 600 bad 0`；`jobs=7`；`panopt release --verify --manifest release/PANOPT-REL1.json`：`ok:true golden_digest:0x34c07b816b4d3943 samples:12 abi_version:0x000100`；`Cargo.lock` `source =` 0 行、零新增 `unsafe` ✅。
-- CI 终态：待推送后回填。
+- CI 终态：提交 `ddf5008` 已推送 `origin/main`，CI run `52815994199` 截至 2026-12-30 19:01 UTC 全部 9 个 job 仍为 queued（平台全局排队阻塞约 17 分钟，未产生 conclusion），`gh run watch` 两次遇 `api.github.com` TLS handshake timeout；按外部阻塞停止重试，不宣称 CI 10/10 全绿（详见 `/workspace/panopt-consistency-audit-0.82.0.md` 第 5 节）。
